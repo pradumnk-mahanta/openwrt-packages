@@ -22,22 +22,21 @@ starts **Publish OpenWrt APK Feed**. If no pins change, the run ends after the c
 ## Install on a router
 
 APK expands `${APK_ARCH}` in the repository file to select the matching index.
-
-```sh
-(
-    set -e
-    # 1. Trust the feed signing key
-    wget -O /etc/apk/keys/openwrt-packages-pm.pem \
-        'https://raw.githubusercontent.com/pradumnk-mahanta/openwrt-packages/main/feed/keys/openwrt-packages-pm.pem'
-
-    # 2. Add the feed
-    printf '%s\n' 'https://raw.githubusercontent.com/pradumnk-mahanta/openwrt-packages/main/feed/25.12.6/${APK_ARCH}/packages.adb' > /etc/apk/repositories.d/openwrt-packages-pm.list
-
-    # To pin the feed to Filogic, replace ${APK_ARCH} above with aarch64_cortex-a53.
-
-    # 3. Refresh the package index
-    apk update
-)
+##### 1. Trust the feed signing key
+```
+wget -O /etc/apk/keys/openwrt-packages-pm.pem 'https://raw.githubusercontent.com/pradumnk-mahanta/openwrt-packages/main/feed/keys/openwrt-packages-pm.pem'
+```
+##### 2. Add the feed
+```
+printf '%s\n' 'https://raw.githubusercontent.com/pradumnk-mahanta/openwrt-packages/main/feed/25.12.6/${APK_ARCH}/packages.adb' > /etc/apk/repositories.d/openwrt-packages-pm.list
+```
+##### e.g.
+```
+printf '%s\n' 'https://raw.githubusercontent.com/pradumnk-mahanta/openwrt-packages/main/feed/25.12.6/aarch64_cortex-a53/packages.adb' > /etc/apk/repositories.d/openwrt-packages-pm.list
+```
+##### 3. Refresh the package index
+```
+apk update
 ```
 
 Install the packages you want individually. For example,
@@ -51,7 +50,7 @@ Install the packages you want individually. For example,
 - `luci-theme-fluent` — Fluent theme
 - `pangolin-cli` — Pangolin CLI and site connector
 
-## Move a Newt site to Pangolin CLI
+## Start Pangolin CLI
 
 With the feed configured, install the APK. It creates `/etc/pangolin` and
 `pangolin-site.env` with root-only permissions when they are missing.
@@ -70,12 +69,8 @@ SITE_SECRET='replace-with-site-secret'
 PANGOLIN_ENDPOINT='https://pangolin.itryto.win'
 ```
 
-If Newt is installed, stop and disable it before starting Pangolin with the
-same credentials.
 
 ```sh
-/etc/init.d/newt stop
-/etc/init.d/newt disable
 /etc/init.d/pangolin enable
 /etc/init.d/pangolin start
 logread -e pangolin

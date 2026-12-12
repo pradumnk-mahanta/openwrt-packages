@@ -1,17 +1,33 @@
 import argparse
 import json
+import os
 from pathlib import Path
 import re
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 
-def latest_release(repo):
+def github_token():
+    for name in ("GITHUB_TOKEN", "GH_TOKEN"):
+        token = os.environ.get(name, "").strip()
+        if token:
+            return token
+    return None
+
+
+def latest_release(repo, token=None):
     match = re.fullmatch(r"https://github[.]com/([\w.-]+/[\w.-]+)", repo)
     if not match:
         raise ValueError(f"Expected a GitHub repository URL, got {repo}")
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "openwrt-feed-updater",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     request = Request(
         f"https://api.github.com/repos/{match[1]}/releases/latest",
-        headers={"Accept": "application/vnd.github+json", "User-Agent": "openwrt-feed-updater"},
+        headers=headers,
     )
     with urlopen(request, timeout=30) as response:
         return json.load(response)
@@ -47,9 +63,14 @@ def match_assets(package, assets, series):
 
 def update(config):
     series = config["openwrt"].rsplit(".", 1)[0]
+    token = github_token()
+    releases = {}
     changed = False
     for package in config["packages"]:
-        release = latest_release(package["repo"])
+        repo = package["repo"]
+        if repo not in releases:
+            releases[repo] = latest_release(repo, token=token)
+        release = releases[repo]
         current = package["version"]
         tag = release["tag_name"]
         if tag == current or release["draft"] or release["prerelease"]:
@@ -79,6 +100,11 @@ def main():
             args.config.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
         else:
             print("No compatible package updates found.")
+    except HTTPError as error:
+        hint = ""
+        if error.code in (403, 429) and not github_token():
+            hint = " (set GITHUB_TOKEN or GH_TOKEN for authenticated requests)"
+        parser.exit(1, f"Release update failed: {error}{hint}\n")
     except (KeyError, OSError, ValueError) as error:
         parser.exit(1, f"Release update failed: {error}\n")
 

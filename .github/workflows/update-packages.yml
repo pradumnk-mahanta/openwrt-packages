@@ -21,6 +21,8 @@ jobs:
           ref: main
       - name: Check upstream releases
         id: releases
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           python3 scripts/update-releases.py feed.json
           if ! git diff --quiet -- feed.json; then
