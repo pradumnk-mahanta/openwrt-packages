@@ -1,6 +1,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -28,6 +29,49 @@ def download_asset(package, arch, path):
     return url
 
 
+def run_mkpkg(apk, root, archive, info_options, setup):
+    """Build an APK package with 0:0 file ownership via root or an Alpine container."""
+    is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+    work = root.parent.resolve()
+    if not is_root and setup is not None:
+        staged_setup = work / setup.name
+        shutil.copyfile(setup, staged_setup)
+        setup_arg = f"/work/{staged_setup.name}"
+    else:
+        setup_arg = str(setup) if setup is not None else None
+
+    scripts = []
+    if setup_arg is not None:
+        scripts = ["--script", f"post-install:{setup_arg}", "--script", f"post-upgrade:{setup_arg}"]
+
+    if is_root:
+        for entry in [root, *root.rglob("*")]:
+            os.chown(entry, 0, 0, follow_symlinks=False)
+        subprocess.run(
+            [str(apk), "mkpkg", "--files", str(root), "--output", str(archive), *scripts, *info_options],
+            check=True,
+        )
+        return
+
+    # Run mkpkg as root in Alpine because apk.static ignores LD_PRELOAD/fakeroot on non-root hosts.
+    subprocess.run(
+        [
+            "docker", "run", "--rm",
+            "--mount", f"type=bind,source={work},target=/work",
+            "--mount", f"type=bind,source={apk.resolve()},target=/usr/local/bin/apk,readonly",
+            "alpine:3.23",
+            "sh", "-ec",
+            'cp -a /work/root /tmp/root && chown -R 0:0 /tmp/root && '
+            'out="$1"; uid="$2"; gid="$3"; shift 3; '
+            '/usr/local/bin/apk mkpkg --files /tmp/root --output /tmp/out.apk "$@" && '
+            'cp /tmp/out.apk "/work/$out" && chown "$uid:$gid" "/work/$out"',
+            "sh", archive.name, str(os.getuid()), str(os.getgid()),
+            *scripts, *info_options,
+        ],
+        check=True,
+    )
+
+
 def build_binary_package(apk, package, arch, binary):
     spec = package["binary"]
     name = package["name"]
@@ -38,24 +82,25 @@ def build_binary_package(apk, package, arch, binary):
     executable = root / spec["path"]
     executable.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(binary, executable)
+    for entry in [root, *root.rglob("*")]:
+        if not entry.is_symlink():
+            entry.chmod(0o755 if entry.is_dir() else 0o644)
     executable.chmod(0o755)
     for pattern in ("etc/init.d/*", "usr/libexec/*"):
         for script in root.glob(pattern):
             script.chmod(0o755)
 
     archive = binary.parent / f"{name}-{version}.apk"
-    script_options = []
     setup = packages / f"{name}.post-install"
-    if setup.is_file():
-        script_options = ["--script", f"post-install:{setup}", "--script", f"post-upgrade:{setup}"]
-    subprocess.run(
-        [apk, "mkpkg", "--files", str(root), "--output", str(archive), *script_options,
-         "--info", f"name:{name}", "--info", f"version:{version}",
-         "--info", f"arch:{arch}", "--info", f"url:{package['repo']}",
-         "--info", f"description:{spec['description']}",
-         "--info", f"depends:{spec['depends']}"],
-        check=True,
-    )
+    info_options = [
+        "--info", f"name:{name}",
+        "--info", f"version:{version}",
+        "--info", f"arch:{arch}",
+        "--info", f"url:{package['repo']}",
+        "--info", f"description:{spec['description']}",
+        "--info", f"depends:{spec['depends']}",
+    ]
+    run_mkpkg(apk, root, archive, info_options, setup if setup.is_file() else None)
     return archive
 
 
