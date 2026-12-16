@@ -1,0 +1,13 @@
+{
+	"admin/status/network-topology": {
+		"title": "Network Topology",
+		"order": 2,
+		"action": {
+			"type": "view",
+			"path": "status/network-topology"
+		},
+		"depends": {
+			"acl": [ "luci-app-outline-topology" ]
+		}
+	}
+}

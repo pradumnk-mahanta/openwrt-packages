@@ -1,0 +1,820 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const ROOT = path.resolve(__dirname, '..');
+const PKG = path.join(ROOT, 'packages', 'luci-app-outline-topology');
+const RES = path.join(PKG, 'www', 'luci-static', 'resources');
+
+function createMockDom() {
+	class MockClassList {
+		constructor(el) {
+			this._el = el;
+			this._set = new Set();
+		}
+		_syncFromAttr(val) {
+			this._set = new Set(String(val || '').trim().split(/\s+/).filter(Boolean));
+		}
+		add(...tokens) {
+			tokens.forEach((t) => t && this._set.add(t));
+			this._el._className = Array.from(this._set).join(' ');
+		}
+		remove(...tokens) {
+			tokens.forEach((t) => this._set.delete(t));
+			this._el._className = Array.from(this._set).join(' ');
+		}
+		toggle(token, force) {
+			if (force === undefined) force = !this._set.has(token);
+			if (force) this._set.add(token);
+			else this._set.delete(token);
+			this._el._className = Array.from(this._set).join(' ');
+			return force;
+		}
+		contains(token) {
+			return this._set.has(token);
+		}
+	}
+
+	class MockElement {
+		constructor(tag, ns) {
+			this.tagName = String(tag || 'div').toUpperCase();
+			this.namespaceURI = ns || null;
+			this.attributes = Object.create(null);
+			this.children = [];
+			this.parentNode = null;
+			this._className = '';
+			this.classList = new MockClassList(this);
+			this._text = '';
+			this._html = '';
+			this.value = '';
+			this._isConnected = false;
+			this._listeners = Object.create(null);
+			this.style = {
+				_props: Object.create(null),
+				setProperty: (k, v) => { this.style._props[k] = String(v); },
+				getPropertyValue: (k) => this.style._props[k] || ''
+			};
+			this.width = 0;
+			this.height = 0;
+			this._rect = { left: 0, top: 0, width: 800, height: 320, right: 800, bottom: 320 };
+		}
+		get className() { return this._className; }
+		set className(v) {
+			this._className = String(v || '');
+			this.classList._syncFromAttr(this._className);
+		}
+		get isConnected() {
+			if (this._isConnected) return true;
+			let cur = this.parentNode;
+			while (cur) {
+				if (cur._isConnected) return true;
+				cur = cur.parentNode;
+			}
+			return false;
+		}
+		set isConnected(v) {
+			this._isConnected = !!v;
+		}
+		get firstChild() { return this.children[0] || null; }
+		get textContent() {
+			if (this.children.length === 0) return this._text;
+			return this.children.map((c) => c.textContent || '').join('');
+		}
+		set textContent(v) {
+			this.children = [];
+			this._text = v == null ? '' : String(v);
+		}
+		get innerHTML() { return this._html; }
+		set innerHTML(v) {
+			this.children = [];
+			this._html = String(v || '');
+		}
+		setAttribute(k, v) {
+			const val = String(v);
+			this.attributes[k] = val;
+			if (k === 'class') this.className = val;
+		}
+		getAttribute(k) {
+			if (k === 'class') return this.className;
+			return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null;
+		}
+		removeAttribute(k) {
+			delete this.attributes[k];
+		}
+		appendChild(child) {
+			if (!child) return child;
+			if (child.parentNode && child.parentNode !== this) {
+				child.parentNode.removeChild(child);
+			}
+			child.parentNode = this;
+			this.children.push(child);
+			return child;
+		}
+		removeChild(child) {
+			const idx = this.children.indexOf(child);
+			if (idx >= 0) {
+				this.children.splice(idx, 1);
+				child.parentNode = null;
+			}
+			return child;
+		}
+		replaceChildren(...nodes) {
+			this.children.forEach((c) => { c.parentNode = null; });
+			this.children = [];
+			nodes.forEach((n) => this.appendChild(n));
+		}
+		addEventListener(type, fn) {
+			if (!this._listeners[type]) this._listeners[type] = [];
+			this._listeners[type].push(fn);
+		}
+		removeEventListener(type, fn) {
+			if (!this._listeners[type]) return;
+			this._listeners[type] = this._listeners[type].filter((f) => f !== fn);
+		}
+		dispatchEvent(ev) {
+			ev = ev || {};
+			if (!ev.type) return;
+			(this._listeners[ev.type] || []).slice().forEach((fn) => fn(ev));
+		}
+		click() {
+			this.dispatchEvent({ type: 'click', target: this });
+		}
+		getBoundingClientRect() {
+			return this._rect;
+		}
+		getContext(kind) {
+			if (kind !== '2d') return null;
+			return {
+				setTransform() {},
+				clearRect() {},
+				fillRect() {},
+				beginPath() {},
+				moveTo() {},
+				lineTo() {},
+				arc() {},
+				fill() {},
+				stroke() {},
+				drawImage() {},
+				createLinearGradient() { return { addColorStop() {} }; },
+				createRadialGradient() { return { addColorStop() {} }; },
+				getImageData() { return { data: new Uint8ClampedArray([58, 131, 247, 255]) }; }
+			};
+		}
+		querySelector(selector) {
+			return this.querySelectorAll(selector)[0] || null;
+		}
+		querySelectorAll(selector) {
+			const out = [];
+			const matchOne = (el, sel) => {
+				if (sel.startsWith('.')) return el.classList.contains(sel.slice(1));
+				if (sel.startsWith('#')) return el.attributes.id === sel.slice(1);
+				return el.tagName.toLowerCase() === sel.toLowerCase();
+			};
+			const parts = selector.split(',').map((s) => s.trim()).filter(Boolean);
+			const visit = (node) => {
+				for (const ch of node.children || []) {
+					if (ch.tagName && parts.some((p) => matchOne(ch, p))) out.push(ch);
+					visit(ch);
+				}
+			};
+			visit(this);
+			return out;
+		}
+	}
+
+	const listeners = Object.create(null);
+	const docEl = new MockElement('html');
+	docEl._isConnected = true;
+	const head = new MockElement('head');
+	const body = new MockElement('body');
+	const maincontent = new MockElement('div');
+	maincontent.setAttribute('id', 'maincontent');
+	docEl.appendChild(head);
+	docEl.appendChild(body);
+	body.appendChild(maincontent);
+
+	const document = {
+		hidden: false,
+		documentElement: docEl,
+		head,
+		body,
+		createElement: (tag) => new MockElement(tag),
+		createElementNS: (ns, tag) => new MockElement(tag, ns),
+		createTextNode: (text) => ({ nodeType: 3, textContent: String(text || ''), parentNode: null }),
+		getElementById: (id) => {
+			if (id === 'maincontent') return maincontent;
+			return body.querySelector('#' + id) || head.querySelector('#' + id);
+		},
+		querySelector: (sel) => docEl.querySelector(sel),
+		querySelectorAll: (sel) => docEl.querySelectorAll(sel),
+		addEventListener: (type, fn) => {
+			if (!listeners[type]) listeners[type] = [];
+			listeners[type].push(fn);
+		},
+		removeEventListener: (type, fn) => {
+			if (!listeners[type]) return;
+			listeners[type] = listeners[type].filter((f) => f !== fn);
+		},
+		_listeners: listeners
+	};
+
+	const rafCallbacks = new Map();
+	let nextRafId = 1;
+	const observers = [];
+	const resizeObservers = [];
+
+	class MockMutationObserver {
+		constructor(cb) {
+			this.cb = cb;
+			this.disconnected = false;
+			this.targets = [];
+			observers.push(this);
+		}
+		observe(target) { this.targets.push(target); }
+		disconnect() { this.disconnected = true; }
+		trigger(records = []) {
+			if (!this.disconnected) this.cb(records, this);
+		}
+	}
+
+	class MockResizeObserver {
+		constructor(cb) {
+			this.cb = cb;
+			this.disconnected = false;
+			resizeObservers.push(this);
+		}
+		observe() {}
+		disconnect() { this.disconnected = true; }
+	}
+
+	const winListeners = Object.create(null);
+	const window = {
+		devicePixelRatio: 1,
+		atob: (s) => globalThis.atob(s),
+		fetchCalls: [],
+		fetch: (url) => {
+			window.fetchCalls.push(url);
+			return Promise.resolve({ ok: true });
+		},
+		matchMedia: (q) => ({
+			matches: false,
+			media: q,
+			addEventListener() {},
+			removeEventListener() {}
+		}),
+		getComputedStyle: () => ({
+			getPropertyValue: (name) => {
+				if (name === '--chart-blue') return '#3a83f7';
+				if (name === '--chart-green') return '#00a240';
+				return '';
+			}
+		}),
+		requestAnimationFrame: (fn) => {
+			const id = nextRafId++;
+			rafCallbacks.set(id, fn);
+			return id;
+		},
+		cancelAnimationFrame: (id) => {
+			rafCallbacks.delete(id);
+		},
+		addEventListener: (type, fn) => {
+			if (!winListeners[type]) winListeners[type] = [];
+			winListeners[type].push(fn);
+		},
+		removeEventListener: (type, fn) => {
+			if (!winListeners[type]) return;
+			winListeners[type] = winListeners[type].filter((f) => f !== fn);
+		}
+	};
+
+	return {
+		document,
+		window,
+		maincontent,
+		head,
+		body,
+		observers,
+		resizeObservers,
+		rafCallbacks,
+		MockMutationObserver,
+		MockResizeObserver
+	};
+}
+
+function loadLuciModule(filePath, env, extra = {}) {
+	const code = fs.readFileSync(filePath, 'utf8');
+	const requires = Object.assign({
+		baseclass: {
+			extend: (obj) => obj
+		}
+	}, extra.requires || {});
+
+	const wrapped = code
+		.replace(/^'require\s+([^']+?)\s+as\s+([A-Za-z0-9_$]+)';/gm, (_, mod, alias) => `const ${alias} = __require(${JSON.stringify(mod)});`)
+		.replace(/^'require\s+([^']+)';/gm, (_, mod) => {
+			const base = mod.split('.').pop();
+			return `const ${base} = __require(${JSON.stringify(mod)});`;
+		});
+
+	const sandbox = {
+		window: env.window,
+		document: env.document,
+		MutationObserver: env.MockMutationObserver,
+		ResizeObserver: env.MockResizeObserver,
+		L: extra.L || {
+			env: { resource: '/luci-static/resources', resource_version: 'test1', requestpath: ['admin', 'status', 'network-topology'] },
+			resource: (p) => '/luci-static/resources/' + p,
+			url: (...parts) => '/cgi-bin/luci/' + parts.join('/')
+		},
+		__require: (name) => {
+			if (!(name in requires)) throw new Error('Missing mock LuCI module: ' + name);
+			return requires[name];
+		},
+		console,
+		Buffer,
+		Math,
+		Date,
+		Map,
+		Set,
+		Array,
+		Object,
+		Number,
+		String,
+		Boolean,
+		RegExp,
+		Error,
+		JSON,
+		Promise,
+		parseInt,
+		isNaN
+	};
+
+	const fn = vm.runInNewContext('(function(){ "use strict";\n' + wrapped + '\n})', sandbox, { filename: filePath });
+	return fn();
+}
+
+test('package layout, line endings, metadata, and security contracts', () => {
+	const menuPath = path.join(PKG, 'usr', 'share', 'luci', 'menu.d', 'luci-app-outline-topology.json');
+	const aclPath = path.join(PKG, 'usr', 'share', 'rpcd', 'acl.d', 'luci-app-outline-topology.json');
+	const ucodePath = path.join(PKG, 'usr', 'share', 'rpcd', 'ucode', 'luci.outline_topology');
+	const postInstallPath = path.join(ROOT, 'packages', 'luci-app-outline-topology.post-install');
+	const cssPath = path.join(RES, 'outline-topology', 'topology.css');
+
+	for (const f of [menuPath, aclPath, ucodePath, postInstallPath, cssPath]) {
+		const buf = fs.readFileSync(f);
+		assert.equal(buf.includes(13), false, `${path.basename(f)} must use LF line endings`);
+	}
+
+	const menu = JSON.parse(fs.readFileSync(menuPath, 'utf8'));
+	assert.ok(menu['admin/status/network-topology'], 'registers admin/status/network-topology under Status');
+	assert.equal(menu['admin/status/network-topology'].order, 2);
+	assert.deepEqual(menu['admin/status/network-topology'].action, { type: 'view', path: 'status/network-topology' });
+	assert.deepEqual(menu['admin/status/network-topology'].depends, { acl: ['luci-app-outline-topology'] });
+	assert.equal(menu['admin/status/overview'], undefined, 'does not overwrite Status -> Overview');
+
+	const acl = JSON.parse(fs.readFileSync(aclPath, 'utf8'));
+	const entry = acl['luci-app-outline-topology'];
+	assert.ok(entry && entry.read, 'defines read ACL');
+	assert.equal(entry.write, undefined, 'strictly read-only ACL (no write block)');
+	assert.deepEqual(entry.read.ubus['luci.outline_topology'], ['wired', 'routes']);
+	assert.deepEqual(entry.read.uci, ['nlbwmon']);
+	assert.ok(entry.read.file['/proc/net/arp']);
+	assert.ok(entry.read.file['/usr/sbin/nlbw -c json -g mac -n']);
+
+	const ucode = fs.readFileSync(ucodePath, 'utf8');
+	const rtnlPos = ucode.indexOf("import * as rtnl from 'rtnl';");
+	const uciPos = ucode.indexOf("from 'uci';");
+	const fsPos = ucode.indexOf("from 'fs';");
+	assert.ok(rtnlPos >= 0 && uciPos > rtnlPos && fsPos > rtnlPos, 'imports rtnl before uci and fs');
+	assert.match(ucode, /FDB_LIMIT\s*=\s*4096/);
+	assert.match(ucode, /MAX_HOSTS\s*=\s*512/);
+	assert.match(ucode, /MAX_PER_PORT\s*=\s*128/);
+	assert.match(ucode, /PROBE4\s*=\s*'198\.51\.100\.1'/);
+	assert.match(ucode, /PROBE6\s*=\s*'2001:db8::1'/);
+	assert.match(ucode, /return\s*\{\s*'luci\.outline_topology'\s*:\s*methods\s*\}/);
+	assert.equal(/writefile|system\s*\(|popen|commit\s*\(/.test(ucode), false, 'backend must remain strictly read-only');
+
+	const postInstall = fs.readFileSync(postInstallPath, 'utf8');
+	assert.match(postInstall, /^#!\/bin\/sh\n/);
+	assert.match(postInstall, /luci-indexcache/);
+	assert.match(postInstall, /\/etc\/init\.d\/rpcd reload/);
+
+	const css = fs.readFileSync(cssPath, 'utf8');
+	assert.match(css, /\.ot-topo-root\s*\{[\s\S]*--panel-bg[\s\S]*--chart-blue[\s\S]*--chart-green/);
+	assert.match(css, /@container\s*\(max-width:/);
+	assert.match(css, /\.ot-topo-root\s+button\.ot-link-btn/);
+	assert.match(css, /\.ot-topo-root\s+\.ot-topo-node/);
+});
+
+test('feed metadata and build script support for local packages', () => {
+	const feed = JSON.parse(fs.readFileSync(path.join(ROOT, 'feed.json'), 'utf8'));
+	const pkg = feed.packages.find((p) => p.name === 'luci-app-outline-topology');
+	assert.ok(pkg, 'feed.json contains luci-app-outline-topology');
+	assert.equal(pkg.version, '1.0.0');
+	assert.equal(pkg.local.arch, 'noarch');
+	assert.equal(pkg.local.revision, 1);
+	for (const dep of ['luci-base', 'rpcd-mod-ucode', 'ucode-mod-fs', 'ucode-mod-uci', 'ucode-mod-rtnl']) {
+		assert.match(pkg.local.depends, new RegExp(`\\b${dep}\\b`));
+	}
+
+	const syncPy = fs.readFileSync(path.join(ROOT, 'scripts', 'sync-releases.py'), 'utf8');
+	assert.match(syncPy, /def build_package_from_tree\(/);
+	assert.match(syncPy, /def build_local_package\(/);
+	assert.match(syncPy, /if "local" in package:/);
+	assert.equal((syncPy.match(/^\s*run_mkpkg\(/gm) || []).length, 1, 'shared helper avoids duplicating mkpkg invocation');
+
+	const updatePy = fs.readFileSync(path.join(ROOT, 'scripts', 'update-releases.py'), 'utf8');
+	assert.match(updatePy, /if "local" in package/);
+
+	const checkPy = fs.readFileSync(path.join(ROOT, 'scripts', 'check-feed-sync.py'), 'utf8');
+	assert.match(checkPy, /if "binary" in package or "local" in package:/);
+
+	const readme = fs.readFileSync(path.join(ROOT, 'README.md'), 'utf8');
+	assert.match(readme, /`luci-app-outline-topology`/);
+});
+
+test('brands.identify recognizes OUIs, random MACs, and hostname hints', () => {
+	const env = createMockDom();
+	const brands = loadLuciModule(path.join(RES, 'outline-topology', 'brands.js'), env);
+
+	const apple = brands.identify('workstation', '00:17:f2:11:22:33');
+	assert.equal(apple.priv, false);
+	assert.ok(apple.brand && /apple/i.test(apple.brand.n));
+
+	const randomMacHint = brands.identify('Pradumn-iPhone', '02:aa:bb:cc:dd:ee');
+	assert.equal(randomMacHint.priv, true);
+	assert.equal(randomMacHint.type, 'phone');
+	assert.ok(randomMacHint.brand && /apple/i.test(randomMacHint.brand.n));
+
+	const consoleHint = brands.identify('PS5-LivingRoom', '02:aa:bb:cc:dd:ee');
+	assert.equal(consoleHint.type, 'game');
+	assert.ok(consoleHint.brand && /playstation|sony/i.test(consoleHint.brand.n));
+});
+
+test('topology model, mergeDevices, DeviceRates, and wires calculation', () => {
+	const env = createMockDom();
+	const topo = loadLuciModule(path.join(RES, 'outline-topology', 'topology.js'), env);
+
+	assert.equal(topo.cleanHostname('---'), '');
+	assert.equal(topo.cleanHostname('?'), '');
+	assert.equal(topo.cleanHostname('nas-box'), 'nas-box');
+
+	const ifs = [
+		{
+			interface: 'wan',
+			up: true,
+			proto: 'pppoe',
+			device: 'eth1',
+			l3_device: 'pppoe-wan',
+			'ipv4-address': [{ address: '203.0.113.42', mask: 32 }],
+			'ipv6-address': [],
+			'dns-server': ['1.1.1.1'],
+			route: [{ target: '0.0.0.0', mask: 0, nexthop: '203.0.113.1', metric: 0 }]
+		},
+		{
+			interface: 'wg0',
+			up: true,
+			proto: 'wireguard',
+			device: 'wg0',
+			l3_device: 'wg0',
+			'ipv4-address': [{ address: '10.8.0.2', mask: 24 }],
+			'ipv6-address': [],
+			'dns-server': [],
+			route: [{ target: '0.0.0.0', mask: 0, nexthop: '0.0.0.0', metric: 0 }]
+		},
+		{
+			interface: 'lan',
+			up: true,
+			proto: 'static',
+			device: 'br-lan',
+			l3_device: 'br-lan',
+			'ipv4-address': [{ address: '192.168.1.1', mask: 24 }],
+			'ipv6-address': [],
+			'dns-server': [],
+			route: []
+		}
+	];
+
+	const devs = {
+		'eth1': { devtype: 'ethernet', up: true, carrier: true, speed: '2500F', statistics: { rx_bytes: 100000, tx_bytes: 50000 } },
+		'pppoe-wan': { devtype: 'ppp', conduit: 'eth1', up: true, carrier: true, macaddr: 'aa:bb:cc:00:00:01', statistics: { rx_bytes: 100000, tx_bytes: 50000 } },
+		'wg0': { devtype: 'wireguard', up: true, carrier: true, statistics: { rx_bytes: 20000, tx_bytes: 10000 } },
+		'br-lan': { type: 'bridge', bridge: true, 'bridge-members': ['lan1', 'lan2', 'phy1-ap0'], macaddr: 'aa:bb:cc:00:00:02' },
+		'lan1': { devtype: 'dsa', carrier: true, speed: '1000F', statistics: { rx_bytes: 10000, tx_bytes: 20000 } },
+		'lan2': { devtype: 'dsa', carrier: true, speed: '2500F', statistics: { rx_bytes: 0, tx_bytes: 0 } },
+		'phy1-ap0': { devtype: 'wlan', wireless: true, carrier: true, statistics: { rx_bytes: 30000, tx_bytes: 90000 } }
+	};
+
+	const wireless = {
+		radio1: {
+			up: true,
+			config: { band: '5g', channel: '36', htmode: 'HE80' },
+			interfaces: [
+				{
+					ifname: 'phy1-ap0',
+					config: { mode: 'ap', ssid: 'Home-5G', encryption: 'sae-mixed' },
+					iwinfo: { ifname: 'phy1-ap0', mode: 'Master', ssid: 'Home-5G', channel: 36, frequency: 5180 }
+				},
+				{
+					ifname: 'phy1-ap1',
+					config: { mode: 'ap', ssid: 'Guest', encryption: 'none' },
+					iwinfo: { ifname: 'phy1-ap1', mode: 'Master', ssid: 'Guest', channel: 36, frequency: 5180 }
+				}
+			]
+		}
+	};
+
+	const stations = [
+		{ ifname: 'phy1-ap0', mac: '11:22:33:44:55:66', signal: -54 }
+	];
+
+	const fdb = [
+		{ mac: 'de:ad:be:ef:00:01', port: 'lan1', bridge: 'br-lan', vlan: 1, seen: 2 },
+		{ mac: 'de:ad:be:ef:00:02', port: 'lan2', bridge: 'br-lan', vlan: 1, seen: 1 }
+	];
+
+	const aps = topo.apInterfaces(wireless);
+	assert.deepEqual([...aps.ifnames], ['phy1-ap0', 'phy1-ap1']);
+	assert.equal(aps.bands['phy1-ap0'], '5 GHz');
+
+	const arpText = [
+		'IP address       HW type     Flags       HW address            Mask     Device',
+		'192.168.1.50     0x1         0x2         de:ad:be:ef:00:01     *        br-lan',
+		'192.168.1.99     0x1         0x0         de:ad:be:ef:00:99     *        br-lan'
+	].join('\n');
+	const lanDevs = topo.lanDevices(ifs);
+	assert.deepEqual([...lanDevs], ['br-lan']);
+	const arp = topo.parseArp(arpText, lanDevs, ifs);
+	assert.equal(arp.length, 1);
+	assert.equal(arp[0].mac, 'de:ad:be:ef:00:01');
+
+	const devices = topo.mergeDevices({
+		leases: [{ macaddr: '11:22:33:44:55:66', ipaddr: '192.168.1.20', hostname: 'Pixel-9', expires: 3600 }],
+		arp,
+		stations,
+		bands: aps.bands,
+		fdbPorts: topo.topologyModel.resolveFdbPorts({ fdb, devs, ifs, wireless, devices: [] }),
+		hints: { 'DE:AD:BE:EF:00:02': { name: 'Server-NAS', ipaddrs: ['192.168.1.80'] } }
+	});
+	assert.equal(devices.length, 3);
+	const wifiClient = devices.find((d) => d.macaddr === '11:22:33:44:55:66');
+	assert.equal(wifiClient.wifi.band, '5 GHz');
+	assert.equal(wifiClient.wifiIfname, 'phy1-ap0');
+	const lanClient = devices.find((d) => d.macaddr === 'de:ad:be:ef:00:02');
+	assert.equal(lanClient.hostname, 'Server-NAS');
+	assert.equal(lanClient.port, 'lan2');
+
+	const prev = topo.topologyModel.updateRates(null, devs, 1000).next;
+	const { rates: devRates } = topo.topologyModel.updateRates(prev, {
+		...devs,
+		'pppoe-wan': { ...devs['pppoe-wan'], statistics: { rx_bytes: 1100000, tx_bytes: 550000 } },
+		'lan1': { ...devs.lan1, statistics: { rx_bytes: 110000, tx_bytes: 220000 } }
+	}, 3000);
+
+	const model = topo.topologyModel.build({
+		board: { hostname: 'OutlineBox', model: 'FriendlyARM NanoPi R6S' },
+		info: { uptime: 7320 },
+		ifs,
+		devs,
+		wireless,
+		stations,
+		devices,
+		fdb,
+		routes: [{ family: 4, dev: 'wg0', metric: 0 }, { family: 4, dev: 'pppoe-wan', metric: 0 }],
+		devRates
+	});
+
+	assert.equal(model.mode, 'router');
+	assert.equal(model.router.hostname, 'OutlineBox');
+	assert.equal(model.router.ip, '192.168.1.1');
+	assert.equal(model.router.online, true);
+	assert.equal(model.uplinks.length, 1);
+	assert.equal(model.uplinks[0].iface, 'wan');
+	assert.ok(model.uplinks[0].tunnel && model.uplinks[0].tunnel.iface === 'wg0', 'WireGuard tunnel absorbs onto physical WAN uplink');
+	assert.equal(model.radios.length, 1);
+	assert.equal(model.radios[0].gen, 'Wi-Fi 6');
+	assert.equal(model.radios[0].ssids[1].open, true);
+	assert.equal(model.wired.mode, 'ports');
+	assert.equal(model.wired.ports.length, 2);
+	assert.equal(model.totalDevices, 3);
+
+	const dr = new topo.DeviceRates();
+	assert.equal(dr.update({ source: 'nlbwmon', interval: 10, columns: ['mac', 'rx_bytes', 'tx_bytes'], data: [['11:22:33:44:55:66', 1000, 500]] }, 10000).rates.size, 0);
+	const dr2 = dr.update({ source: 'nlbwmon', interval: 10, columns: ['mac', 'rx_bytes', 'tx_bytes'], data: [['11:22:33:44:55:66', 11000, 5500]] }, 20000);
+	assert.equal(dr2.rates.get('11:22:33:44:55:66').down, 1000);
+	assert.equal(dr2.rates.get('11:22:33:44:55:66').up, 500);
+
+	assert.equal(topo.topologyWires.speedTier(0), 0);
+	assert.equal(topo.topologyWires.speedTier(50e3), 1);
+	assert.equal(topo.topologyWires.speedTier(2e6), 2);
+	assert.equal(topo.topologyWires.speedTier(20e6), 3);
+	const geom = topo.topologyWires.curve({ l: 0, r: 100, t: 20, b: 80, cy: 50 }, { l: 250, r: 350, t: 20, b: 80, cy: 50 });
+	const resampled = topo.topologyWires.resample(geom.pts);
+	const arc = topo.topologyWires.buildArc(resampled.pts);
+	assert.ok(arc.len >= 149);
+});
+
+test('TopologyPanel renders interactive filter buttons and tears down observers safely', () => {
+	const env = createMockDom();
+	const topo = loadLuciModule(path.join(RES, 'outline-topology', 'topology.js'), env);
+
+	const filters = [];
+	const navs = [];
+	const panel = new topo.TopologyPanel({
+		onFilter: (f) => filters.push(f),
+		onNavigate: (t) => navs.push(t)
+	});
+
+	const model = topo.topologyModel.build({
+		board: { hostname: 'CoreRouter', model: 'TestRouter' },
+		info: { uptime: 3600 },
+		ifs: [
+			{ interface: 'wan', up: true, proto: 'dhcp', device: 'eth0', l3_device: 'eth0', 'ipv4-address': [{ address: '198.51.100.2', mask: 24 }], 'ipv6-address': [], 'dns-server': ['9.9.9.9'], route: [{ target: '0.0.0.0', mask: 0, nexthop: '198.51.100.1', metric: 0 }] },
+			{ interface: 'lan', up: true, proto: 'static', device: 'br-lan', l3_device: 'br-lan', 'ipv4-address': [{ address: '192.168.10.1', mask: 24 }], 'ipv6-address': [], 'dns-server': [], route: [] }
+		],
+		devs: {
+			eth0: { devtype: 'ethernet', up: true, carrier: true, speed: '1000F' },
+			'br-lan': { type: 'bridge', bridge: true, 'bridge-members': ['lan1', 'wlan0'] },
+			lan1: { devtype: 'dsa', up: true, carrier: true, speed: '1000F' },
+			wlan0: { devtype: 'wlan', wireless: true, carrier: true }
+		},
+		wireless: {
+			radio0: {
+				up: true,
+				config: { band: '2g', channel: '6', htmode: 'HT40' },
+				interfaces: [{ ifname: 'wlan0', config: { mode: 'ap', ssid: 'IoT-Net', encryption: 'psk2' }, iwinfo: { ifname: 'wlan0', mode: 'Master', ssid: 'IoT-Net', channel: 6 } }]
+			}
+		},
+		stations: [{ ifname: 'wlan0', mac: 'aa:bb:cc:dd:ee:01', signal: -60 }],
+		devices: [
+			{ macaddr: 'aa:bb:cc:dd:ee:01', ipaddr: '192.168.10.10', wifi: { band: '2.4 GHz', signal: -60 }, wifiIfname: 'wlan0' },
+			{ macaddr: 'aa:bb:cc:dd:ee:02', ipaddr: '192.168.10.11', port: 'lan1' }
+		],
+		fdb: [{ mac: 'aa:bb:cc:dd:ee:02', port: 'lan1', bridge: 'br-lan', seen: 1 }]
+	});
+
+	panel.render(model);
+	assert.equal(panel.countEl.textContent, '2');
+	assert.equal(panel.statusEl.textContent, 'Online');
+	assert.ok(panel.nodes.radios.length === 1);
+	assert.ok(panel.nodes.wiredPorts.length === 1);
+
+	panel.nodes.radios[0].ssids[0].el.click();
+	panel.nodes.wiredPorts[0].el.click();
+	panel.viewAllBtn.click();
+	panel.nodes.router.click();
+
+	assert.deepEqual(JSON.parse(JSON.stringify(filters)), [
+		{ type: 'ssid', ifname: 'wlan0', label: 'IoT-Net · 2.4 GHz' },
+		{ type: 'port', port: 'lan1', label: 'lan1' },
+		null
+	]);
+	assert.deepEqual([...navs], ['network']);
+
+	panel.destroy();
+	assert.equal(panel._destroyed, true);
+	assert.ok(env.observers.every((o) => o.disconnected));
+});
+
+test('network-topology view keeps stylesheet scoped inside #view, filters clients, and enforces wasConnected lifecycle', async () => {
+	const env = createMockDom();
+	const brands = loadLuciModule(path.join(RES, 'outline-topology', 'brands.js'), env);
+	const topo = loadLuciModule(path.join(RES, 'outline-topology', 'topology.js'), env);
+
+	const polls = [];
+	const rpcResponses = {
+		'system.board': { hostname: 'HomeGW', model: 'TestBoard' },
+		'system.info': { uptime: 4200 },
+		'network.interface.dump': {
+			interface: [
+				{ interface: 'wan', up: true, proto: 'dhcp', device: 'eth0', l3_device: 'eth0', 'ipv4-address': [{ address: '203.0.113.5', mask: 24 }], 'ipv6-address': [], 'dns-server': ['1.1.1.1'], route: [{ target: '0.0.0.0', mask: 0, nexthop: '203.0.113.1', metric: 0 }] },
+				{ interface: 'lan', up: true, proto: 'static', device: 'br-lan', l3_device: 'br-lan', 'ipv4-address': [{ address: '192.168.1.1', mask: 24 }], 'ipv6-address': [], 'dns-server': [], route: [] }
+			]
+		},
+		'network.device.status': {
+			eth0: { devtype: 'ethernet', carrier: true, speed: '1000F' },
+			'br-lan': { type: 'bridge', bridge: true, 'bridge-members': ['lan1', 'wlan0'] },
+			lan1: { devtype: 'dsa', carrier: true, speed: '1000F' },
+			wlan0: { devtype: 'wlan', wireless: true, carrier: true }
+		},
+		'luci-rpc.getWirelessDevices': {
+			radio0: { up: true, config: { band: '5g', channel: '36', htmode: 'HE80' }, interfaces: [{ ifname: 'wlan0', config: { mode: 'ap', ssid: 'OutlineWiFi', encryption: 'sae' } }] }
+		},
+		'iwinfo.assoclist': {
+			results: [{ mac: '00:17:f2:11:22:33', signal: -52 }]
+		},
+		'luci-rpc.getDHCPLeases': {
+			dhcp_leases: [
+				{ macaddr: '00:17:f2:11:22:33', ipaddr: '192.168.1.10', hostname: 'MacBook-Pro', expires: 3600 },
+				{ macaddr: 'aa:bb:cc:11:22:33', ipaddr: '192.168.1.20', hostname: 'Workstation', expires: 3600 }
+			]
+		},
+		'luci-rpc.getHostHints': {},
+		'luci.outline_topology.wired': {
+			hosts: [{ mac: 'aa:bb:cc:11:22:33', port: 'lan1', bridge: 'br-lan', seen: 1 }],
+			crowded: false
+		},
+		'luci.outline_topology.routes': { routes: [{ family: 4, dev: 'eth0', metric: 0 }] }
+	};
+
+	const viewSpec = loadLuciModule(
+		path.join(RES, 'view', 'status', 'network-topology.js'),
+		env,
+		{
+			requires: {
+				view: { extend: (o) => o },
+				rpc: {
+					declare: (opts) => () => {
+						const key = `${opts.object}.${opts.method}`;
+						const val = rpcResponses[key];
+						if (opts.expect && typeof opts.expect === 'object' && !('' in opts.expect)) {
+							const expectKeys = Object.keys(opts.expect);
+							if (expectKeys.length === 1 && val && typeof val === 'object') {
+								return Promise.resolve(val[expectKeys[0]] !== undefined ? val[expectKeys[0]] : opts.expect[expectKeys[0]]);
+							}
+						}
+						return Promise.resolve(val);
+					}
+				},
+				fs: {
+					read: (p) => Promise.resolve(p === '/proc/net/arp' ? 'IP address HW type Flags HW address Mask Device\n192.168.1.20 0x1 0x2 aa:bb:cc:11:22:33 * br-lan\n' : ''),
+					exec_direct: () => Promise.resolve(null)
+				},
+				ui: { addNotification: () => {} },
+				poll: {
+					add: (fn, interval) => polls.push({ fn, interval, active: true }),
+					remove: (fn) => polls.forEach((p) => { if (p.fn === fn) p.active = false; })
+				},
+				'outline-topology.topology': topo,
+				'outline-topology.brands': brands
+			}
+		}
+	);
+
+	const loaded = await viewSpec.load();
+	assert.equal(env.window.fetchCalls.length, 1, 'pre-warms topology.css via fetch in load()');
+	assert.match(env.window.fetchCalls[0], /outline-topology\/topology\.css/);
+
+	const root = viewSpec.render(loaded);
+	assert.ok(root.classList.contains('ot-topo-root'));
+	assert.equal(env.head.querySelectorAll('link').length, 0, 'never injects stylesheet into <head> (Outline router poison gate)');
+	const scopedCss = root.querySelector('link');
+	assert.ok(scopedCss && scopedCss.getAttribute('rel') === 'stylesheet', 'embeds stylesheet inside #view root');
+
+	// Verify connected lifecycle latch: ticking before mount must NOT tear down poll
+	assert.equal(polls.length, 1);
+	await polls[0].fn();
+	assert.equal(polls[0].active, true, 'pre-mount poll tick preserves lifecycle until mounted');
+
+	// Simulate LuCI mounting root into #maincontent
+	env.maincontent.appendChild(root);
+	assert.equal(root.isConnected, true);
+
+	// Test client filtering by tab and search
+	const rowsInitial = root.querySelectorAll('.ot-list-item');
+	assert.equal(rowsInitial.length, 2);
+
+	const segBtns = root.querySelectorAll('.ot-seg-btn');
+	const wifiBtn = segBtns.find((b) => b.textContent.includes('Wi-Fi'));
+	const wiredBtn = segBtns.find((b) => b.textContent.includes('Wired'));
+	const allBtn = segBtns.find((b) => b.textContent.includes('All'));
+	assert.ok(wifiBtn && wiredBtn && allBtn);
+
+	wifiBtn.click();
+	assert.equal(root.querySelectorAll('.ot-list-item').length, 1);
+	assert.match(root.querySelector('.ot-list-title').textContent, /MacBook-Pro/);
+
+	wiredBtn.click();
+	assert.equal(root.querySelectorAll('.ot-list-item').length, 1);
+	assert.match(root.querySelector('.ot-list-title').textContent, /Workstation/);
+
+	allBtn.click();
+	const search = root.querySelector('.ot-search-input');
+	search.value = 'macbook';
+	search.dispatchEvent({ type: 'input', target: search });
+	assert.equal(root.querySelectorAll('.ot-list-item').length, 1);
+
+	// Reset search and verify topology SSID click filters client list with chip
+	search.value = '';
+	search.dispatchEvent({ type: 'input', target: search });
+	const ssidBtn = root.querySelector('.ot-topo-row');
+	assert.ok(ssidBtn);
+	ssidBtn.click();
+	const chip = root.querySelector('.ot-filter-chip');
+	assert.ok(chip, 'clicking SSID node displays active filter chip');
+	assert.equal(root.querySelectorAll('.ot-list-item').length, 1);
+	chip.click();
+	assert.equal(root.querySelectorAll('.ot-list-item').length, 2, 'clicking filter chip clears filter');
+
+	// Tick once while connected so wasConnected latches, then detach & verify teardown
+	await polls[0].fn();
+	assert.equal(polls[0].active, true);
+	env.maincontent.removeChild(root);
+	assert.equal(root.isConnected, false);
+	await polls[0].fn();
+	assert.equal(polls[0].active, false, 'detaching after mount tears down polling and observers');
+});

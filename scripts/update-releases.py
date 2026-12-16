@@ -67,6 +67,8 @@ def update(config):
     releases = {}
     changed = False
     for package in config["packages"]:
+        if "local" in package or "repo" not in package:
+            continue
         repo = package["repo"]
         if repo not in releases:
             releases[repo] = latest_release(repo, token=token)
