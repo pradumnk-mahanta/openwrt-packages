@@ -72,36 +72,57 @@ def run_mkpkg(apk, root, archive, info_options, setup):
     )
 
 
-def build_binary_package(apk, package, arch, binary):
-    spec = package["binary"]
+def build_package_from_tree(apk, package, spec, arch, work_dir, binary=None):
     name = package["name"]
     version = f'{package["version"]}-r{spec["revision"]}'
-    root = binary.parent / "root"
+    root = work_dir / "root"
     packages = Path(__file__).resolve().parent.parent / "packages"
-    shutil.copytree(packages / name, root)
-    executable = root / spec["path"]
-    executable.parent.mkdir(parents=True, exist_ok=True)
-    shutil.move(binary, executable)
+    source_dir = packages / name
+    if source_dir.is_dir():
+        shutil.copytree(source_dir, root)
+    else:
+        root.mkdir(parents=True, exist_ok=True)
+
+    extra_executables = []
+    if binary is not None:
+        executable = root / spec["path"]
+        executable.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(binary, executable)
+        extra_executables.append(executable)
+
     for entry in [root, *root.rglob("*")]:
         if not entry.is_symlink():
             entry.chmod(0o755 if entry.is_dir() else 0o644)
-    executable.chmod(0o755)
-    for pattern in ("etc/init.d/*", "usr/libexec/*"):
+    for pattern in ("etc/init.d/*", "etc/uci-defaults/*", "usr/libexec/*"):
         for script in root.glob(pattern):
-            script.chmod(0o755)
+            if script.is_file() and not script.is_symlink():
+                script.chmod(0o755)
+    for executable in extra_executables:
+        executable.chmod(0o755)
 
-    archive = binary.parent / f"{name}-{version}.apk"
+    archive = work_dir / f"{name}-{version}.apk"
     setup = packages / f"{name}.post-install"
+    url = spec.get("url") or package.get("url") or package.get("repo") or ""
     info_options = [
         "--info", f"name:{name}",
         "--info", f"version:{version}",
         "--info", f"arch:{arch}",
-        "--info", f"url:{package['repo']}",
         "--info", f"description:{spec['description']}",
-        "--info", f"depends:{spec['depends']}",
     ]
+    if url:
+        info_options.extend(["--info", f"url:{url}"])
+    if spec.get("depends"):
+        info_options.extend(["--info", f"depends:{spec['depends']}"])
     run_mkpkg(apk, root, archive, info_options, setup if setup.is_file() else None)
     return archive
+
+
+def build_binary_package(apk, package, arch, binary):
+    return build_package_from_tree(apk, package, package["binary"], arch, binary.parent, binary=binary)
+
+
+def build_local_package(apk, package, arch, work_dir):
+    return build_package_from_tree(apk, package, package["local"], arch, work_dir)
 
 
 def package_filename(apk, name, arch, path, url):
@@ -123,6 +144,17 @@ def package_filename(apk, name, arch, path, url):
 
 def sync(config, apk, output):
     for package in config["packages"]:
+        if "local" in package:
+            spec = package["local"]
+            arch = spec.get("arch", "noarch")
+            directories = [output / config["openwrt"] / target_arch for target_arch in config["architectures"]]
+            with tempfile.TemporaryDirectory() as work:
+                archive = build_local_package(apk, package, arch, Path(work))
+                for directory in directories:
+                    directory.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(archive, directory / archive.name)
+            continue
+
         destinations = {}
         for target_arch in config["architectures"]:
             arch = target_arch if target_arch in package["assets"] else "noarch"

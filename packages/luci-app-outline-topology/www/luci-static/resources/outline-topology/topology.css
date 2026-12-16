@@ -1,0 +1,916 @@
+/*
+ * Outline Network Topology Dashboard stylesheet.
+ * Uses luci-theme-outline design tokens with neutral fallbacks for other themes.
+ */
+
+.ot-topo-root {
+	--ot-panel-bg: var(--panel-bg, #ffffff);
+	--ot-panel-border: var(--panel-border, rgba(0, 0, 0, 0.1));
+	--ot-border: var(--border, rgba(0, 0, 0, 0.1));
+	--ot-border-strong: var(--input, rgba(0, 0, 0, 0.16));
+	--ot-elevated: var(--elevated, #ffffff);
+	--ot-elevated-2: var(--elevated-secondary, #f5f5f5);
+	--ot-muted: var(--muted, rgba(13, 13, 13, 0.05));
+	--ot-hover: var(--hover, rgba(0, 0, 0, 0.05));
+	--ot-soft-hover: var(--soft-hover, rgba(13, 13, 13, 0.1));
+	--ot-text: var(--foreground, #0d0d0d);
+	--ot-text-2: var(--muted-foreground, #5d5d5d);
+	--ot-text-3: var(--text-tertiary, #8f8f8f);
+	--ot-accent: var(--accent, #3a83f7);
+	--ot-link: var(--link, #2c67c5);
+	--ot-accent-soft: var(--accent-a10, rgba(58, 131, 247, 0.1));
+	--ot-ring: var(--ring, #3a83f7);
+	--ot-blue: var(--chart-blue, #3a83f7);
+	--ot-green: var(--chart-green, #00a240);
+	--ot-orange: var(--chart-orange, #e25507);
+	--ot-red: var(--chart-red, #e02e2a);
+	--ot-teal: var(--info, #2c67c5);
+	--ot-purple: var(--chart-orange, #e25507);
+	--ot-gray: var(--text-tertiary, #8f8f8f);
+	--ot-green-soft: var(--success-a15, rgba(0, 162, 64, 0.15));
+	--ot-blue-soft: var(--info-a15, rgba(44, 103, 197, 0.15));
+	--ot-orange-soft: var(--warning-a15, rgba(226, 85, 7, 0.15));
+	--ot-red-soft: var(--destructive-a15, rgba(224, 46, 42, 0.15));
+	--ot-shadow-sm: var(--shadow-sm, 0 1px 2px -1px rgba(0, 0, 0, 0.08));
+	--ot-font: var(--font-sans, system-ui, -apple-system, "Segoe UI", sans-serif);
+	--ot-mono-font: var(--font-mono, ui-monospace, "SF Mono", Menlo, Consolas, monospace);
+	--ot-ease: cubic-bezier(0.23, 1, 0.32, 1);
+
+	color: var(--ot-text);
+	font-family: var(--ot-font);
+	font-variant-numeric: tabular-nums;
+}
+
+:root[data-darkmode="true"] .ot-topo-root {
+	--ot-panel-bg: var(--panel-bg, #0a0a0a);
+	--ot-panel-border: var(--panel-border, rgba(237, 237, 237, 0.08));
+	--ot-border: var(--border, rgba(237, 237, 237, 0.08));
+	--ot-border-strong: var(--input, rgba(237, 237, 237, 0.16));
+	--ot-elevated: var(--elevated, #131313);
+	--ot-elevated-2: var(--elevated-secondary, #1b1b1b);
+	--ot-muted: var(--muted, rgba(237, 237, 237, 0.05));
+	--ot-hover: var(--hover, rgba(237, 237, 237, 0.07));
+	--ot-soft-hover: var(--soft-hover, rgba(237, 237, 237, 0.1));
+	--ot-text: var(--foreground, #ededed);
+	--ot-text-2: var(--muted-foreground, rgba(237, 237, 237, 0.65));
+	--ot-text-3: var(--text-tertiary, rgba(237, 237, 237, 0.47));
+	--ot-accent: var(--accent, #006efe);
+	--ot-link: var(--link, #5ba2fe);
+	--ot-accent-soft: var(--accent-a10, rgba(0, 110, 254, 0.12));
+	--ot-ring: var(--ring, rgba(91, 162, 254, 0.74));
+	--ot-blue: var(--chart-blue, #3a83f7);
+	--ot-green: var(--chart-green, #40c977);
+	--ot-orange: var(--chart-orange, #fb6a22);
+	--ot-red: var(--chart-red, #ff6764);
+	--ot-teal: var(--info, #5ba2fe);
+	--ot-purple: var(--chart-orange, #fb6a22);
+	--ot-gray: var(--text-tertiary, rgba(237, 237, 237, 0.47));
+	--ot-green-soft: var(--success-a15, rgba(64, 201, 119, 0.15));
+	--ot-blue-soft: var(--info-a15, rgba(91, 162, 254, 0.15));
+	--ot-orange-soft: var(--warning-a15, rgba(255, 133, 73, 0.15));
+	--ot-red-soft: var(--destructive-a15, rgba(255, 103, 100, 0.15));
+}
+
+.ot-topo-root .hidden { display: none !important; }
+.ot-topo-root .ot-mono { font-family: var(--ot-mono-font); font-size: 12px; letter-spacing: -0.01em; }
+
+/* ── Sections & hairline cards (ChatGPT Settings rhythm) ── */
+.ot-section { margin-bottom: 2rem; }
+.ot-section:last-child { margin-bottom: 0; }
+
+.ot-section-head {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px 12px;
+	margin: 0 0 12px;
+}
+.ot-section-head h3 {
+	display: inline-flex;
+	align-items: baseline;
+	gap: 8px;
+	margin: 0;
+	padding: 0;
+	border: 0;
+	color: var(--ot-text);
+	font-size: 16px;
+	font-weight: 500;
+	line-height: 24px;
+}
+.ot-count {
+	color: var(--ot-text-2);
+	font-size: 13px;
+	font-weight: 500;
+}
+
+.ot-card {
+	position: relative;
+	min-width: 0;
+	padding: 18px 20px;
+	border: 1px solid var(--ot-panel-border);
+	border-radius: 16px;
+	background: var(--ot-panel-bg);
+}
+
+.ot-topo-root button.ot-link-btn,
+.ot-topo-root a.ot-link-btn {
+	display: inline-flex;
+	align-items: center;
+	height: auto;
+	padding: 0;
+	border: 0;
+	border-radius: 4px;
+	background: transparent;
+	color: var(--ot-link);
+	font: inherit;
+	font-size: 13px;
+	font-weight: 500;
+	line-height: 20px;
+	text-decoration: none;
+	cursor: pointer;
+	box-shadow: none;
+}
+.ot-topo-root button.ot-link-btn:hover,
+.ot-topo-root a.ot-link-btn:hover {
+	background: transparent;
+	text-decoration: underline;
+}
+.ot-topo-root button.ot-link-btn:focus-visible,
+.ot-topo-root a.ot-link-btn:focus-visible {
+	outline: 2px solid var(--ot-ring);
+	outline-offset: 2px;
+}
+
+/* ── Status pills & badges ── */
+.ot-pill {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	height: 22px;
+	padding: 0 9px;
+	border-radius: 999px;
+	background: var(--ot-muted);
+	color: var(--ot-text-2);
+	font-size: 12px;
+	font-weight: 500;
+	line-height: 16px;
+	white-space: nowrap;
+}
+.ot-pill::before {
+	content: "";
+	width: 6px;
+	height: 6px;
+	border-radius: 50%;
+	background: currentColor;
+}
+.ot-pill.sm { height: 20px; padding: 0 8px; font-size: 11.5px; }
+.ot-pill.ok { background: var(--ot-green-soft); color: var(--ot-green); }
+.ot-pill.bad { background: var(--ot-red-soft); color: var(--ot-red); }
+.ot-pill.off { background: var(--ot-muted); color: var(--ot-text-2); }
+
+.ot-ico {
+	--c: var(--ot-gray);
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	flex: none;
+	width: 32px;
+	height: 32px;
+	border-radius: 10px;
+	color: var(--c);
+	background: var(--ot-muted);
+}
+.ot-ico svg { width: 16px; height: 16px; }
+.ot-topo-ico-sm { width: 24px; height: 24px; border-radius: 7px; }
+.ot-topo-ico-sm svg { width: 13px; height: 13px; }
+
+.ot-band {
+	flex: none;
+	display: inline-flex;
+	align-items: center;
+	height: 20px;
+	padding: 0 7px;
+	border-radius: 999px;
+	background: var(--ot-muted);
+	color: var(--ot-text-2);
+	font-size: 11px;
+	font-weight: 500;
+	line-height: 16px;
+	white-space: nowrap;
+}
+.ot-band-2g { background: var(--ot-green-soft); color: var(--ot-green); }
+.ot-band-5g { background: var(--ot-blue-soft); color: var(--ot-blue); }
+.ot-band-6g { background: var(--ot-orange-soft); color: var(--ot-orange); }
+.ot-band-60g { background: var(--ot-accent-soft); color: var(--ot-accent); }
+
+/* ── Topology head controls & legend ── */
+.ot-topo-head-aside {
+	display: inline-flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 8px 12px;
+	min-width: 0;
+	max-width: 100%;
+}
+.ot-topo-legend {
+	display: inline-flex;
+	align-items: center;
+	gap: 10px;
+	color: var(--ot-text-2);
+	font-size: 12px;
+	font-weight: 400;
+}
+.ot-topo-leg {
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+	white-space: nowrap;
+}
+.ot-topo-leg-bar {
+	position: relative;
+	width: 16px;
+	height: 2px;
+	border-radius: 999px;
+}
+.ot-topo-leg-bar::after {
+	content: "";
+	position: absolute;
+	top: 50%;
+	width: 4px;
+	height: 4px;
+	border-radius: 50%;
+	transform: translateY(-50%);
+}
+.ot-topo-leg.is-down .ot-topo-leg-bar { background: var(--ot-blue); }
+.ot-topo-leg.is-down .ot-topo-leg-bar::after { right: 0; background: var(--ot-blue); }
+.ot-topo-leg.is-up .ot-topo-leg-bar { background: var(--ot-green); }
+.ot-topo-leg.is-up .ot-topo-leg-bar::after { left: 0; background: var(--ot-green); }
+
+/* ── Topology stage, SVG wires, Canvas optical flow ── */
+.ot-topology { container-type: inline-size; }
+.ot-topo-stage {
+	position: relative;
+	isolation: isolate;
+	padding: 4px 2px;
+}
+.ot-topo-wires {
+	position: absolute;
+	inset: 0;
+	z-index: 1;
+	overflow: visible;
+	pointer-events: none;
+}
+.ot-topo-flows {
+	position: absolute;
+	inset: 0;
+	width: 100%;
+	height: 100%;
+	z-index: 1;
+	pointer-events: none;
+}
+
+.ot-topo-wire {
+	fill: none;
+	stroke: var(--ot-border-strong);
+	stroke-opacity: 0.72;
+	stroke-width: 1.5;
+	stroke-linecap: round;
+	stroke-linejoin: round;
+	transition: stroke 0.25s var(--ot-ease), stroke-opacity 0.25s var(--ot-ease);
+}
+.ot-topo-wire.is-main { stroke-width: 1.75; }
+.ot-topo-wire.is-active { stroke: var(--c, var(--ot-accent)); stroke-opacity: 0.36; }
+
+.ot-topo-pin {
+	fill: var(--ot-panel-bg);
+	stroke: var(--ot-border-strong);
+	stroke-width: 1.5;
+	transition: stroke 0.25s var(--ot-ease);
+}
+.ot-topo-pin.is-active { stroke: var(--c, var(--ot-accent)); }
+
+/* 4-column desktop flow (fits Outline's 920px measure comfortably) */
+.ot-topo-grid {
+	position: relative;
+	z-index: 2;
+	display: grid;
+	grid-template-columns: minmax(156px, 0.9fr) minmax(114px, 0.6fr) minmax(180px, 1.05fr) minmax(240px, 1.45fr);
+	align-items: center;
+	gap: 12px clamp(18px, 3cqi, 34px);
+}
+.ot-topo-col { min-width: 0; display: flex; flex-direction: column; gap: 10px; }
+.ot-topo-col-link { align-items: center; justify-content: center; }
+
+/* Nodes (soft Outline surface + 1px hairline border; explicit button reset) */
+.ot-topo-root .ot-topo-node {
+	display: flex;
+	align-items: center;
+	justify-content: flex-start;
+	gap: 11px;
+	width: 100%;
+	height: auto;
+	min-width: 0;
+	margin: 0;
+	padding: 11px 13px;
+	border: 1px solid var(--ot-border);
+	border-radius: 12px;
+	background: var(--ot-muted);
+	box-shadow: none;
+	color: var(--ot-text);
+	font-family: inherit;
+	font-size: 14px;
+	font-weight: 400;
+	line-height: 1.35;
+	text-align: left;
+	white-space: normal;
+	cursor: pointer;
+	transition: background-color 0.15s, border-color 0.15s, transform 0.12s var(--ot-ease);
+}
+.ot-topo-root button.ot-topo-node:hover {
+	background: var(--ot-hover);
+	border-color: var(--ot-border-strong);
+}
+.ot-topo-root button.ot-topo-node:active { transform: scale(0.985); }
+.ot-topo-root .ot-topo-node:focus-visible { outline: 2px solid var(--ot-ring); outline-offset: 0; }
+.ot-topo-root .ot-topo-node.is-off { opacity: 0.62; }
+
+/* Center Router Hub (elevated Outline surface with crisp border) */
+.ot-topo-root .ot-topo-router {
+	padding: 13px 15px;
+	border-color: var(--ot-border-strong);
+	background: var(--ot-elevated);
+	box-shadow: var(--ot-shadow-sm);
+}
+.ot-topo-root button.ot-topo-router:hover {
+	border-color: var(--ot-accent);
+	background: var(--ot-elevated);
+}
+.ot-topo-router .ot-topo-title {
+	font-size: 14px;
+	font-weight: 600;
+	letter-spacing: -0.01em;
+}
+.ot-topo-router .ot-topo-sub.ot-mono {
+	color: var(--ot-text);
+	opacity: 0.85;
+	font-weight: 500;
+}
+
+.ot-topo-logo {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 36px;
+	height: 36px;
+	flex: none;
+	border-radius: 10px;
+	background: var(--ot-accent-soft);
+	color: var(--ot-accent);
+}
+.ot-topo-logo.is-custom { background: transparent; }
+.ot-topo-logo svg { width: 20px; height: 20px; display: block; }
+.ot-topo-logo img { width: 100%; height: 100%; display: block; object-fit: contain; border-radius: 8px; }
+
+.ot-topo-body {
+	flex: 1 1 auto;
+	min-width: 0;
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+	line-height: 1.35;
+}
+.ot-topo-kicker-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.ot-topo-kicker {
+	min-width: 0;
+	color: var(--ot-text-2);
+	font-size: 11px;
+	font-weight: 500;
+	letter-spacing: 0.015em;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+.ot-topo-tag {
+	flex: none;
+	max-width: 55%;
+	padding: 0 6px;
+	border-radius: 999px;
+	background: var(--ot-accent-soft);
+	color: var(--ot-accent);
+	font-size: 10px;
+	font-weight: 500;
+	line-height: 16px;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+.ot-topo-title {
+	font-size: 13.5px;
+	font-weight: 500;
+	color: var(--ot-text);
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+.ot-topo-sub {
+	color: var(--ot-text-2);
+	font-size: 11.5px;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+.ot-topo-extras { display: flex; flex-direction: column; gap: 8px; }
+.ot-topo-root .ot-topo-extra { padding: 9px 11px; }
+.ot-topo-extra .ot-ico { width: 26px; height: 26px; border-radius: 8px; }
+.ot-topo-extra .ot-ico svg { width: 14px; height: 14px; }
+.ot-topo-root .ot-topo-extra-more { justify-content: center; padding: 7px 11px; color: var(--ot-link); font-size: 12px; font-weight: 500; }
+
+/* Primary link rate capsule */
+.ot-topo-link {
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	gap: 4px;
+	min-width: 0;
+	max-width: 100%;
+	padding: 7px 11px;
+	border: 1px solid var(--ot-border);
+	border-radius: 12px;
+	background: var(--ot-elevated);
+	box-shadow: var(--ot-shadow-sm);
+	text-align: center;
+}
+.ot-topo-rates { display: flex; flex-direction: column; gap: 2px; max-width: 100%; font-size: 12px; font-weight: 600; line-height: 1.25; }
+.ot-topo-rate { white-space: nowrap; }
+.ot-topo-dn { color: var(--ot-blue); }
+.ot-topo-up { color: var(--ot-green); }
+.ot-topo-link-meta {
+	width: 100%;
+	padding-top: 4px;
+	border-top: 1px solid var(--ot-border);
+	color: var(--ot-text-2);
+	font-size: 10.5px;
+	white-space: nowrap;
+	max-width: 100%;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+.ot-topo-tunnel {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	min-width: 0;
+	max-width: 100%;
+	margin-top: 1px;
+	padding: 2px 7px;
+	border-radius: 999px;
+	background: var(--ot-accent-soft);
+	color: var(--ot-accent);
+	font-size: 10.5px;
+	font-weight: 500;
+	white-space: nowrap;
+}
+.ot-topo-tunnel-ico { display: inline-flex; flex: none; width: 11px; height: 11px; }
+.ot-topo-tunnel-ico svg { width: 11px; height: 11px; }
+.ot-topo-tunnel > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+
+/* Downstream branches */
+.ot-topo-branches { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.ot-topo-root .ot-topo-branch {
+	flex-direction: column;
+	align-items: stretch;
+	gap: 6px;
+	padding: 10px 12px;
+	cursor: default;
+}
+.ot-topo-root .ot-topo-branch:hover {
+	background: var(--ot-muted);
+	border-color: var(--ot-border);
+}
+
+.ot-topo-root button.ot-topo-branch-head {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: flex-start;
+	gap: 4px 8px;
+	width: 100%;
+	height: auto;
+	min-width: 0;
+	margin: 0;
+	padding: 2px 4px 7px;
+	border: 0;
+	border-bottom: 1px solid var(--ot-border);
+	border-radius: 0;
+	background: transparent;
+	box-shadow: none;
+	color: var(--ot-text);
+	font-family: inherit;
+	font-size: 13px;
+	font-weight: 500;
+	text-align: left;
+	white-space: normal;
+	cursor: pointer;
+	transition: background-color 0.15s;
+}
+.ot-topo-root button.ot-topo-branch-head:hover { background: var(--ot-hover); border-radius: 8px; }
+.ot-topo-root button.ot-topo-branch-head:focus-visible { outline: 2px solid var(--ot-ring); border-radius: 8px; }
+.ot-topo-branch-title { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 500; min-width: 0; max-width: 100%; }
+.ot-topo-gen { color: var(--ot-text-2); font-size: 11px; font-weight: 500; white-space: nowrap; }
+.ot-topo-branch-rate { margin-left: auto; color: var(--ot-text-2); font-size: 11px; white-space: nowrap; }
+.ot-topo-branch-head .ot-topo-sub { flex-basis: 100%; font-size: 11px; }
+.ot-topo-branch-head .ot-topo-sub:empty { display: none; }
+
+.ot-topo-rows { display: flex; flex-direction: column; gap: 2px; }
+.ot-topo-rows:empty { display: none; }
+.ot-topo-branch:has(> .ot-topo-rows:empty) .ot-topo-branch-head { padding-bottom: 2px; border-bottom: 0; }
+
+.ot-topo-root button.ot-topo-row {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	width: 100%;
+	height: auto;
+	min-width: 0;
+	min-height: 30px;
+	margin: 0;
+	padding: 4px 8px;
+	border: 0;
+	border-radius: 8px;
+	background: transparent;
+	box-shadow: none;
+	color: var(--ot-text);
+	font-family: inherit;
+	font-size: 12.5px;
+	font-weight: 400;
+	text-align: left;
+	white-space: normal;
+	cursor: pointer;
+	transition: background-color 0.15s, transform 0.12s var(--ot-ease);
+}
+.ot-topo-root button.ot-topo-row:hover { background: var(--ot-hover); }
+.ot-topo-root button.ot-topo-row:active { transform: scale(0.99); }
+.ot-topo-root button.ot-topo-row:focus-visible { outline: 2px solid var(--ot-ring); outline-offset: 0; }
+.ot-topo-root button.ot-topo-row.is-off { opacity: 0.56; }
+
+.ot-topo-row-main { flex: 1 1 auto; min-width: 0; display: inline-flex; align-items: center; gap: 6px; }
+.ot-topo-row-name { min-width: 0; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ot-topo-speed {
+	flex: none;
+	padding: 1px 6px;
+	border-radius: 999px;
+	background: var(--ot-panel-bg);
+	border: 1px solid var(--ot-border);
+	color: var(--ot-text-2);
+	font-size: 10.5px;
+	font-weight: 500;
+	line-height: 1.4;
+	white-space: nowrap;
+}
+.ot-topo-row-rate { flex: none; color: var(--ot-text-2); font-size: 11px; white-space: nowrap; }
+.ot-topo-row-rate:empty { display: none; }
+.ot-topo-warn { display: inline-flex; width: 12px; height: 12px; color: var(--ot-orange); flex: none; }
+.ot-topo-warn svg { width: 12px; height: 12px; }
+.ot-topo-root button.ot-topo-row-more { justify-content: center; color: var(--ot-link); font-size: 12px; font-weight: 500; }
+
+.ot-topo-count-btn {
+	flex: none;
+	display: inline-flex;
+	align-items: center;
+	height: 20px;
+	padding: 0 7px;
+	border-radius: 999px;
+	background: var(--ot-panel-bg);
+	border: 1px solid var(--ot-border);
+	color: var(--ot-text);
+	font-size: 11px;
+	font-weight: 500;
+	white-space: nowrap;
+	transition: background-color 0.15s, color 0.15s, border-color 0.15s;
+}
+.ot-topo-root button.ot-topo-row:hover .ot-topo-count-btn,
+.ot-topo-root button.ot-topo-wired-head:hover .ot-topo-count-btn {
+	background: var(--ot-accent-soft);
+	border-color: transparent;
+	color: var(--ot-accent);
+}
+.ot-topo-root button.ot-topo-row.is-off .ot-topo-count-btn { color: var(--ot-text-2); }
+
+.ot-topo-port-pills { display: flex; flex-wrap: wrap; gap: 6px; padding: 2px 2px 0; }
+.ot-topo-port-pill {
+	padding: 2px 8px;
+	border-radius: 8px;
+	background: var(--ot-panel-bg);
+	border: 1px solid var(--ot-border);
+	color: var(--ot-text-2);
+	font-size: 11px;
+	white-space: nowrap;
+}
+.ot-topo-net { padding: 10px 12px; }
+.ot-topo-net .ot-topo-branch-rate:empty { display: none; }
+
+/* ── Discovered devices toolbar & list ── */
+.ot-clients { padding: 16px 20px; container-type: inline-size; }
+
+.ot-clients-bar {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 10px 12px;
+	margin-bottom: 12px;
+}
+
+/* Segmented control (ChatGPT Analytics switcher: 10px well, lifted active pill) */
+.ot-seg {
+	display: inline-flex;
+	align-items: center;
+	gap: 2px;
+	padding: 2px;
+	border-radius: 10px;
+	background: var(--ot-muted);
+}
+.ot-topo-root button.ot-seg-btn {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	height: 26px;
+	margin: 0;
+	padding: 0 10px;
+	border: 0;
+	border-radius: 8px;
+	background: transparent;
+	box-shadow: none;
+	color: var(--ot-text-2);
+	font-family: inherit;
+	font-size: 12px;
+	font-weight: 500;
+	line-height: 16px;
+	cursor: pointer;
+	transition: color 0.15s, background-color 0.15s;
+}
+.ot-topo-root button.ot-seg-btn:hover {
+	color: var(--ot-text);
+	background: transparent;
+}
+.ot-topo-root button.ot-seg-btn.is-active {
+	background: var(--ot-panel-bg);
+	color: var(--ot-text);
+	box-shadow: var(--ot-shadow-sm);
+}
+.ot-topo-root button.ot-seg-btn:focus-visible { outline: 2px solid var(--ot-ring); outline-offset: -2px; }
+
+.ot-search-box {
+	position: relative;
+	display: flex;
+	align-items: center;
+	flex: 1 1 200px;
+	max-width: 280px;
+	min-width: 0;
+}
+.ot-search-ico {
+	position: absolute;
+	left: 11px;
+	display: inline-flex;
+	width: 14px;
+	height: 14px;
+	color: var(--ot-text-3);
+	pointer-events: none;
+}
+.ot-search-ico svg { width: 14px; height: 14px; }
+.ot-topo-root input.ot-search-input {
+	width: 100%;
+	height: 32px;
+	margin: 0;
+	padding: 0 12px 0 32px;
+	border: 1px solid var(--ot-border);
+	border-radius: 999px;
+	background: var(--input-bg, var(--ot-panel-bg));
+	color: var(--ot-text);
+	font-family: inherit;
+	font-size: 13px;
+	line-height: 18px;
+	box-shadow: none;
+}
+.ot-topo-root input.ot-search-input::placeholder { color: var(--ot-text-3); }
+.ot-topo-root input.ot-search-input:focus {
+	outline: none;
+	border-color: var(--ot-ring);
+}
+
+/* Filter chip */
+.ot-filter-bar {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	min-width: 0;
+	max-width: 100%;
+	margin: 0 0 10px;
+}
+.ot-topo-root button.ot-filter-chip {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	height: 26px;
+	min-width: 0;
+	max-width: 100%;
+	margin: 0;
+	padding: 0 8px 0 10px;
+	border: 0;
+	border-radius: 999px;
+	background: var(--ot-accent-soft);
+	box-shadow: none;
+	color: var(--ot-link);
+	font-family: inherit;
+	font-size: 12px;
+	font-weight: 500;
+	cursor: pointer;
+	transition: background-color 0.15s;
+}
+.ot-topo-root button.ot-filter-chip:hover { background: var(--accent-a30, rgba(58, 131, 247, 0.22)); }
+.ot-topo-root button.ot-filter-chip:focus-visible { outline: 2px solid var(--ot-ring); }
+.ot-filter-chip-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ot-filter-chip-x { display: inline-flex; width: 13px; height: 13px; flex: none; }
+.ot-filter-chip-x svg { width: 13px; height: 13px; }
+
+.ot-card.ot-card-flash { animation: ot-topo-flash 0.9s var(--ot-ease); }
+@keyframes ot-topo-flash {
+	0% { border-color: var(--ot-accent); box-shadow: 0 0 0 2px var(--ot-accent-soft); }
+	100% { border-color: var(--ot-panel-border); box-shadow: none; }
+}
+
+.ot-device-rate-note { margin: 0 0 10px; color: var(--ot-text-2); font-size: 12px; }
+.ot-device-rates { display: flex; flex-wrap: wrap; gap: 2px 12px; margin-top: 3px; color: var(--ot-text-2); }
+.ot-device-rate { font-family: var(--ot-mono-font); font-size: 11px; white-space: nowrap; }
+
+.ot-list {
+	margin: 0 -8px;
+	padding: 0;
+	list-style: none;
+}
+@container (min-width: 680px) {
+	.ot-list {
+		display: grid;
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+		gap: 0 16px;
+	}
+	.ot-list > li.ot-empty { grid-column: 1 / -1; }
+}
+
+.ot-list-item {
+	display: flex;
+	align-items: center;
+	gap: 12px;
+	min-width: 0;
+	padding: 10px 8px;
+	border-radius: 10px;
+	border-top: 1px solid var(--ot-border);
+	transition: background-color 0.15s;
+}
+.ot-list-item:first-child { border-top-color: transparent; }
+@container (min-width: 680px) {
+	.ot-list-item:nth-child(2) { border-top-color: transparent; }
+}
+.ot-list-item:hover { background: var(--ot-hover); }
+
+.ot-list-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; line-height: 1.35; }
+.ot-list-title { font-size: 13.5px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ot-list-sub { color: var(--ot-text-2); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ot-list-aside { flex: none; display: flex; flex-direction: column; align-items: flex-end; gap: 3px; text-align: right; color: var(--ot-text-2); font-size: 12px; }
+
+.ot-kind { color: var(--ot-text-2); }
+.ot-kind::after { content: " · "; }
+
+.ot-tag-row { display: inline-flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 6px; }
+.ot-tag {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	height: 20px;
+	padding: 0 7px;
+	border-radius: 999px;
+	background: var(--ot-muted);
+	color: var(--ot-text-2);
+	font-size: 11px;
+	font-weight: 500;
+	line-height: 16px;
+	white-space: nowrap;
+}
+.ot-tag-wifi { background: var(--ot-blue-soft); color: var(--ot-blue); }
+.ot-tag-wifi svg { width: 11px; height: 11px; }
+.ot-device-source { color: var(--ot-text-2); font-size: 11.5px; white-space: nowrap; }
+
+.ot-avatar {
+	--c: var(--ot-blue);
+	flex: none;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 34px;
+	height: 34px;
+	border-radius: 50%;
+	background: var(--c);
+	color: #fff;
+	font-size: 14px;
+	font-weight: 600;
+	text-transform: uppercase;
+}
+.ot-avatar svg { width: 17px; height: 17px; }
+.ot-avatar.ot-avatar-brand { color: var(--f, #fff); }
+.ot-avatar.ot-avatar-brand.inv { background-color: var(--ot-text); color: var(--ot-panel-bg); }
+.ot-avatar .ot-logo { width: 16px; height: 16px; fill: currentColor; }
+.ot-avatar b { font-size: 14px; font-weight: 700; line-height: 1; text-transform: none; }
+.ot-avatar.ot-type { background: var(--ot-muted); color: var(--ot-text-2); }
+
+.ot-empty {
+	padding: 24px 8px 16px;
+	text-align: center;
+	color: var(--ot-text-2);
+	font-size: 13px;
+}
+.ot-empty-action {
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	gap: 6px;
+}
+
+.ot-topo-root button.ot-more {
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	width: 100%;
+	height: 36px;
+	margin: 10px 0 0;
+	padding: 0 12px;
+	border: 0;
+	border-radius: 999px;
+	background: var(--ot-muted);
+	box-shadow: none;
+	color: var(--ot-text);
+	font-family: inherit;
+	font-size: 13px;
+	font-weight: 500;
+	cursor: pointer;
+	transition: background-color 0.15s;
+}
+.ot-topo-root button.ot-more:hover { background: var(--ot-soft-hover); }
+.ot-topo-root button.ot-more:focus-visible { outline: 2px solid var(--ot-ring); }
+
+/* ── Responsive Topology breakpoints ── */
+@container (max-width: 760px) {
+	.ot-topo-grid {
+		grid-template-columns: minmax(180px, 0.92fr) minmax(220px, 1.35fr);
+		grid-template-rows: minmax(min-content, 1fr) auto minmax(min-content, 1fr);
+		align-items: center;
+		gap: 10px 30px;
+	}
+	.ot-topo-col-up { grid-column: 1; grid-row: 1; align-self: end; }
+	.ot-topo-col-link { grid-column: 1; grid-row: 2; align-self: center; align-items: stretch; padding-left: 34px; }
+	.ot-topo-col-router { grid-column: 1; grid-row: 3; align-self: start; }
+	.ot-topo-col-down { grid-column: 2; grid-row: 1 / 4; align-self: center; }
+	.ot-topo-extras { padding-left: 34px; }
+	.ot-topo-link { flex-direction: row; flex-wrap: wrap; justify-content: space-between; gap: 4px 10px; text-align: left; }
+	.ot-topo-link-meta { width: auto; padding-top: 0; border-top: 0; }
+	.ot-topo-rates { flex-direction: row; flex-wrap: wrap; gap: 2px 10px; }
+	.ot-topo-tunnel { margin-top: 0; }
+}
+
+@container (max-width: 500px) {
+	.ot-topo-grid {
+		grid-template-columns: minmax(0, 1fr);
+		grid-template-rows: auto;
+		gap: 10px;
+	}
+	.ot-topo-col-up,
+	.ot-topo-col-link,
+	.ot-topo-col-router,
+	.ot-topo-col-down {
+		grid-column: auto;
+		grid-row: auto;
+		align-self: auto;
+	}
+	.ot-topo-extras { padding-left: 34px; }
+	.ot-topo-col-link { align-items: stretch; padding-left: 34px; }
+	.ot-topo-link { flex-direction: row; flex-wrap: wrap; justify-content: space-between; gap: 4px 10px; text-align: left; }
+	.ot-topo-link-meta { width: auto; padding-top: 0; border-top: 0; }
+	.ot-topo-rates { flex-direction: row; flex-wrap: wrap; gap: 2px 10px; }
+	.ot-topo-tunnel { margin-top: 0; }
+	.ot-topo-col-down { padding-left: 28px; }
+	.ot-topo-root button.ot-topo-row { min-height: 36px; }
+}
+
+@media (max-width: 640px) {
+	.ot-card { padding: 14px; }
+	.ot-topo-legend { display: none; }
+	.ot-hide-sm { display: none; }
+	.ot-search-box { max-width: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.ot-topo-flows { display: none; }
+	.ot-card.ot-card-flash { animation: none; }
+}

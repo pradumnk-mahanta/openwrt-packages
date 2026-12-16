@@ -61,6 +61,7 @@ Install the packages you want individually. For example,
 - `luci-app-vantage` — Vantage live dashboard and firewall overview
 - `luci-app-vantage-aps` — Vantage paired access point monitoring add-on (depends on `luci-app-vantage`)
 - `luci-app-vantage-traffic` — Vantage experimental per-device traffic add-on (depends on `luci-app-vantage`)
+- `luci-app-outline-topology` — Outline-styled interactive network topology and discovered devices dashboard
 - `luci-app-vantage-tailscale` — Vantage read-only Tailscale status tile add-on (depends on `luci-app-vantage`)
 - `luci-theme-consola` — Consola UniFi-inspired theme and live dashboard
 - `pangolin-cli` — Pangolin CLI and site connector
