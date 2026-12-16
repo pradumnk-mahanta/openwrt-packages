@@ -48,6 +48,10 @@ Install the packages you want individually. For example,
 - `mwan3` — MWAN3 multi-WAN service
 - `luci-app-mwan3` — LuCI interface for MWAN3
 - `luci-theme-fluent` — Fluent theme
+- `luci-theme-uniwrt` — UniWRT Portal theme (Standard edition)
+- `luci-theme-uniwrt-full` — UniWRT Portal Full edition Traffic Map add-on (depends on `luci-theme-uniwrt`)
+- `luci-theme-carbon` — Carbon glass-style theme
+- `luci-theme-outline` — Outline ChatGPT-style theme
 - `pangolin-cli` — Pangolin CLI and site connector
 
 ## Start Pangolin CLI
@@ -102,6 +106,13 @@ backup contains the site secret.
   [Upstream repository](https://github.com/dl12345/luci-app-mwan3)
 - **luci-theme-fluent** is the Fluent 2-inspired LuCI theme by LazuliKao.
   [Upstream repository](https://github.com/LazuliKao/luci-theme-fluent)
+- **luci-theme-uniwrt** / **luci-theme-uniwrt-full** provide the UniFi-inspired
+  UniWRT Portal LuCI theme and optional Traffic Map add-on by ox1d3x3.
+  [Upstream repository](https://github.com/ox1d3x3/uniwrt-luci)
+- **luci-theme-carbon** is the glass-style LuCI theme by mrjoechen.
+  [Upstream repository](https://github.com/mrjoechen/luci-theme-carbon)
+- **luci-theme-outline** is the ChatGPT-style LuCI theme by tickcount.
+  [Upstream repository](https://github.com/tickcount/luci-theme-outline)
 - **pangolin-cli** repackages the upstream Linux binaries.
   [Release and source](https://github.com/fosrl/cli/releases/tag/0.23.0)
 

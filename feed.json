@@ -47,6 +47,54 @@
       }
     },
     {
+      "name": "luci-theme-uniwrt",
+      "repo": "https://github.com/ox1d3x3/uniwrt-luci",
+      "version": "v2.0.61",
+      "assets": {
+        "noarch": {
+          "file": "luci-theme-uniwrt-2.0.61-r114.apk",
+          "match": "luci-theme-uniwrt-[0-9.]+(?:-r[0-9]+)?[.]apk",
+          "sha256": "f889110332503697296b0c30eb61ec6aeb2ed89a05239d1c1a1653f356adf6a3"
+        }
+      }
+    },
+    {
+      "name": "luci-theme-uniwrt-full",
+      "repo": "https://github.com/ox1d3x3/uniwrt-luci",
+      "version": "v2.0.61",
+      "assets": {
+        "noarch": {
+          "file": "luci-theme-uniwrt-full-2.0.61-r114.apk",
+          "match": "luci-theme-uniwrt-full-[0-9.]+(?:-r[0-9]+)?[.]apk",
+          "sha256": "7401bdd224d7803b3678050c0dee8f12cb48f2554bd5fe210bfd916f9785e85c"
+        }
+      }
+    },
+    {
+      "name": "luci-theme-carbon",
+      "repo": "https://github.com/mrjoechen/luci-theme-carbon",
+      "version": "v1.2.4",
+      "assets": {
+        "noarch": {
+          "file": "luci-theme-carbon-1.2.4-r1.apk",
+          "match": "luci-theme-carbon-[0-9.]+(?:-r[0-9]+)?[.]apk",
+          "sha256": "449791951fb8b592f65293973617b8dad4075fd51db63a2136ba1795340c5580"
+        }
+      }
+    },
+    {
+      "name": "luci-theme-outline",
+      "repo": "https://github.com/tickcount/luci-theme-outline",
+      "version": "v1.5.1",
+      "assets": {
+        "noarch": {
+          "file": "luci-theme-outline-1.5.1-r20261120.apk",
+          "match": "luci-theme-outline-[0-9.]+(?:-r[0-9]+)?[.]apk",
+          "sha256": "2e7fd45f997b0dfc29b9bb37f09ddad5f0fb790142067a946e839e49dbdcad5d"
+        }
+      }
+    },
+    {
       "name": "pangolin-cli",
       "repo": "https://github.com/fosrl/cli",
       "version": "0.24.3",
