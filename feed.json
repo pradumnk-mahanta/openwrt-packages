@@ -172,6 +172,18 @@
       }
     },
     {
+      "name": "luci-theme-consola",
+      "repo": "https://github.com/Alexeiare21/luci-theme-consola",
+      "version": "v1.0.36",
+      "assets": {
+        "noarch": {
+          "file": "luci-theme-consola-1.0.36-r1.apk",
+          "match": "luci-theme-consola-[0-9.]+(?:-r[0-9]+)?[.]apk",
+          "sha256": "fc2fb221afc148d7c2072dcce728d17cbc90121d6b17153275a51111019a6ec7"
+        }
+      }
+    },
+    {
       "name": "pangolin-cli",
       "repo": "https://github.com/fosrl/cli",
       "version": "0.24.3",
