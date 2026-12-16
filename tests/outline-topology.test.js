@@ -363,8 +363,10 @@ test('package layout, line endings, metadata, and security contracts', () => {
 	const ucodePath = path.join(PKG, 'usr', 'share', 'rpcd', 'ucode', 'luci.outline_topology');
 	const postInstallPath = path.join(ROOT, 'packages', 'luci-app-outline-topology.post-install');
 	const cssPath = path.join(RES, 'outline-topology', 'topology.css');
+	const dashCtrlPath = path.join(RES, 'outline-topology', 'dashboard.js');
+	const widgetPath = path.join(RES, 'view', 'dashboard', 'include', '25_topology.js');
 
-	for (const f of [menuPath, aclPath, ucodePath, postInstallPath, cssPath]) {
+	for (const f of [menuPath, aclPath, ucodePath, postInstallPath, cssPath, dashCtrlPath, widgetPath]) {
 		const buf = fs.readFileSync(f);
 		assert.equal(buf.includes(13), false, `${path.basename(f)} must use LF line endings`);
 	}
@@ -381,7 +383,9 @@ test('package layout, line endings, metadata, and security contracts', () => {
 	assert.ok(entry && entry.read, 'defines read ACL');
 	assert.equal(entry.write, undefined, 'strictly read-only ACL (no write block)');
 	assert.deepEqual(entry.read.ubus['luci.outline_topology'], ['wired', 'routes']);
+	assert.deepEqual(entry.read.ubus.file, ['list']);
 	assert.deepEqual(entry.read.uci, ['nlbwmon']);
+	assert.deepEqual(entry.read.file['/www/luci-static/resources/view/dashboard/lib'], ['list']);
 	assert.ok(entry.read.file['/proc/net/arp']);
 	assert.ok(entry.read.file['/usr/sbin/nlbw -c json -g mac -n']);
 
@@ -408,6 +412,7 @@ test('package layout, line endings, metadata, and security contracts', () => {
 	assert.match(css, /@container\s*\(max-width:/);
 	assert.match(css, /\.ot-topo-root\s+button\.ot-link-btn/);
 	assert.match(css, /\.ot-topo-root\s+\.ot-topo-node/);
+	assert.match(css, /\.ot-topo-root\.ot-topo-embedded/);
 });
 
 test('feed metadata and build script support for local packages', () => {
@@ -680,12 +685,17 @@ test('TopologyPanel renders interactive filter buttons and tears down observers 
 	assert.ok(env.observers.every((o) => o.disconnected));
 });
 
-test('network-topology view keeps stylesheet scoped inside #view, filters clients, and enforces wasConnected lifecycle', async () => {
+function createMockEnvAndDash(opts = {}) {
 	const env = createMockDom();
 	const brands = loadLuciModule(path.join(RES, 'outline-topology', 'brands.js'), env);
 	const topo = loadLuciModule(path.join(RES, 'outline-topology', 'topology.js'), env);
 
 	const polls = [];
+	const rpcCalls = [];
+	const libEntries = opts.libEntries !== undefined
+		? opts.libEntries
+		: [{ name: 'widgets.js', type: 'file' }];
+
 	const rpcResponses = {
 		'system.board': { hostname: 'HomeGW', model: 'TestBoard' },
 		'system.info': { uptime: 4200 },
@@ -721,39 +731,41 @@ test('network-topology view keeps stylesheet scoped inside #view, filters client
 		'luci.outline_topology.routes': { routes: [{ family: 4, dev: 'eth0', metric: 0 }] }
 	};
 
-	const viewSpec = loadLuciModule(
-		path.join(RES, 'view', 'status', 'network-topology.js'),
-		env,
-		{
-			requires: {
-				view: { extend: (o) => o },
-				rpc: {
-					declare: (opts) => () => {
-						const key = `${opts.object}.${opts.method}`;
-						const val = rpcResponses[key];
-						if (opts.expect && typeof opts.expect === 'object' && !('' in opts.expect)) {
-							const expectKeys = Object.keys(opts.expect);
-							if (expectKeys.length === 1 && val && typeof val === 'object') {
-								return Promise.resolve(val[expectKeys[0]] !== undefined ? val[expectKeys[0]] : opts.expect[expectKeys[0]]);
-							}
-						}
-						return Promise.resolve(val);
+	const requires = {
+		rpc: {
+			declare: (rpcOpts) => () => {
+				const key = `${rpcOpts.object}.${rpcOpts.method}`;
+				rpcCalls.push(key);
+				const val = rpcResponses[key];
+				if (rpcOpts.expect && typeof rpcOpts.expect === 'object' && !('' in rpcOpts.expect)) {
+					const expectKeys = Object.keys(rpcOpts.expect);
+					if (expectKeys.length === 1 && val && typeof val === 'object') {
+						return Promise.resolve(val[expectKeys[0]] !== undefined ? val[expectKeys[0]] : rpcOpts.expect[expectKeys[0]]);
 					}
-				},
-				fs: {
-					read: (p) => Promise.resolve(p === '/proc/net/arp' ? 'IP address HW type Flags HW address Mask Device\n192.168.1.20 0x1 0x2 aa:bb:cc:11:22:33 * br-lan\n' : ''),
-					exec_direct: () => Promise.resolve(null)
-				},
-				ui: { addNotification: () => {} },
-				poll: {
-					add: (fn, interval) => polls.push({ fn, interval, active: true }),
-					remove: (fn) => polls.forEach((p) => { if (p.fn === fn) p.active = false; })
-				},
-				'outline-topology.topology': topo,
-				'outline-topology.brands': brands
+				}
+				return Promise.resolve(val);
 			}
-		}
-	);
+		},
+		fs: {
+			read: (p) => Promise.resolve(p === '/proc/net/arp' ? 'IP address HW type Flags HW address Mask Device\n192.168.1.20 0x1 0x2 aa:bb:cc:11:22:33 * br-lan\n' : ''),
+			list: () => Promise.resolve(libEntries),
+			exec_direct: () => Promise.resolve(null)
+		},
+		poll: {
+			add: (fn, interval) => polls.push({ fn, interval, active: true }),
+			remove: (fn) => polls.forEach((p) => { if (p.fn === fn) p.active = false; })
+		},
+		'outline-topology.topology': topo,
+		'outline-topology.brands': brands
+	};
+
+	const dash = loadLuciModule(path.join(RES, 'outline-topology', 'dashboard.js'), env, { requires });
+	return { env, topo, brands, polls, rpcCalls, rpcResponses, requires: Object.assign({ 'outline-topology.dashboard': dash, view: { extend: (o) => o } }, requires) };
+}
+
+test('network-topology view keeps stylesheet scoped inside #view, filters clients, and enforces wasConnected lifecycle', async () => {
+	const { env, polls, requires } = createMockEnvAndDash();
+	const viewSpec = loadLuciModule(path.join(RES, 'view', 'status', 'network-topology.js'), env, { requires });
 
 	const loaded = await viewSpec.load();
 	assert.equal(env.window.fetchCalls.length, 1, 'pre-warms topology.css via fetch in load()');
@@ -817,4 +829,78 @@ test('network-topology view keeps stylesheet scoped inside #view, filters client
 	assert.equal(root.isConnected, false);
 	await polls[0].fn();
 	assert.equal(polls[0].active, false, 'detaching after mount tears down polling and observers');
+});
+
+test('25_topology luci-mod-dashboard include renders tabs slot on 25.12+, reuses DOM, throttles slow RPCs, and supports 24.10 fallback', async () => {
+	// 1. OpenWrt 25.12+ (view/dashboard/lib/widgets.js present -> tabs slot)
+	const { env, polls, rpcCalls, requires } = createMockEnvAndDash({
+		libEntries: [{ name: 'widgets.js', type: 'file' }]
+	});
+	const include2512 = loadLuciModule(path.join(RES, 'view', 'dashboard', 'include', '25_topology.js'), env, { requires });
+
+	assert.equal(include2512.widgets.length, 1);
+	assert.equal(include2512.widgets[0].id, 'topology');
+	assert.equal(include2512.widgets[0].slot, 'tabs');
+	assert.equal(include2512.widgets[0].title, 'Network Topology');
+
+	const initData = await include2512.load();
+	assert.equal(polls.length, 0, 'dashboard include relies on luci-mod-dashboard polling without adding a second poller');
+	const out0 = include2512.render(initData);
+	assert.ok(Array.isArray(out0.tabs) && out0.tabs.length === 1);
+	const tab0 = out0.tabs[0];
+	assert.equal(tab0.id, 'topology');
+	assert.equal(tab0.title, 'Network Topology');
+	assert.equal(tab0.count, 2);
+
+	const rootEl = tab0.content();
+	assert.ok(rootEl.classList.contains('ot-topo-root'));
+	assert.ok(rootEl.classList.contains('ot-topo-embedded'));
+	assert.equal(rootEl.querySelectorAll('h2').length, 0, 'embedded tab suppresses duplicate standalone h2 heading');
+	const h3Texts = rootEl.querySelectorAll('h3').map((h) => h.textContent);
+	assert.ok(h3Texts.some((s) => s.startsWith('Network Topology')));
+	assert.ok(h3Texts.some((s) => s.startsWith('Discovered Devices')));
+	assert.equal(rootEl.querySelectorAll('.ot-list-item').length, 2);
+
+	// Mount inside simulated luci-mod-dashboard tab pane
+	const tabPane = env.document.createElement('div');
+	tabPane.setAttribute('data-tab', 'topology');
+	tabPane.appendChild(rootEl);
+	env.maincontent.appendChild(tabPane);
+	env.observers.forEach((o) => o.trigger());
+
+	// Drain initial scheduled animation frame, then verify cbi-tab-active schedules wire layout
+	for (const [id, cb] of Array.from(env.rafCallbacks.entries())) {
+		env.rafCallbacks.delete(id);
+		cb(16);
+	}
+	tabPane.dispatchEvent({ type: 'cbi-tab-active' });
+	assert.ok(env.rafCallbacks.size >= 1, 'activating dashboard tab schedules SVG wire layout');
+
+	// Odd poll tick: throttles slow RPCs (wired/routes) while refreshing fast devs
+	rpcCalls.length = 0;
+	const data1 = await include2512.load();
+	assert.equal(rpcCalls.includes('luci.outline_topology.wired'), false, 'odd dashboard poll tick throttles slow wired RPCD call');
+	const out1 = include2512.render(data1);
+	assert.equal(out1.tabs[0].content(), rootEl, 'retains exact root element across poll ticks so updateTabs preserves focus/canvas');
+
+	// Even poll tick: runs slow refresh again
+	rpcCalls.length = 0;
+	const data2 = await include2512.load();
+	assert.equal(rpcCalls.includes('luci.outline_topology.wired'), true, 'even dashboard poll tick runs slow RPCD refresh');
+	include2512.render(data2);
+
+	// Removing dashboard view tears down controller cleanly
+	env.maincontent.removeChild(tabPane);
+	env.observers.forEach((o) => o.trigger());
+	assert.equal(include2512._ctrl.isDestroyed(), true);
+
+	// 2. OpenWrt 23.05 / 24.10 fallback (no widgets.js -> returns Element directly)
+	const legacy = createMockEnvAndDash({ libEntries: [] });
+	const includeLegacy = loadLuciModule(path.join(RES, 'view', 'dashboard', 'include', '25_topology.js'), legacy.env, { requires: legacy.requires });
+	const legacyData0 = await includeLegacy.load();
+	const legacyEl0 = includeLegacy.render(legacyData0);
+	assert.ok(legacyEl0.classList && legacyEl0.classList.contains('ot-topo-embedded'));
+	const legacyData1 = await includeLegacy.load();
+	const legacyEl1 = includeLegacy.render(legacyData1);
+	assert.equal(legacyEl1, legacyEl0, 'legacy dashboard include retains one DOM element across poll ticks');
 });

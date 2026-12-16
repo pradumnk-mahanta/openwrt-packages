@@ -1757,7 +1757,7 @@ function TopologyPanel(opts) {
 
 	this.el = h('section', { class: 'ot-section ot-topology-section', 'data-panel-key': 'topology' }, [
 		h('div', { class: 'ot-section-head' }, [
-			h('h3', null, [t('Network topology'), this.countEl]),
+			h('h3', null, [t('Network Topology'), this.countEl]),
 			h('div', { class: 'ot-topo-head-aside' }, [this.legendEl, this.statusEl, this.viewAllBtn])
 		]),
 		h('div', { class: 'ot-card ot-topology' }, [this.stage])

@@ -11,9 +11,11 @@
 				"iwinfo": [ "assoclist" ],
 				"luci.outline_topology": [ "wired", "routes" ],
 				"luci-rpc": [ "getDHCPLeases", "getNetworkDevices", "getHostHints", "getWirelessDevices" ],
+				"file": [ "list" ],
 				"uci": [ "get" ]
 			},
 			"file": {
+				"/www/luci-static/resources/view/dashboard/lib": [ "list" ],
 				"/usr/sbin/nlbw -c json -g mac -n": [ "exec" ],
 				"/proc/net/arp": [ "read" ],
 				"/proc/[0-9]*/net/arp": [ "read" ]
