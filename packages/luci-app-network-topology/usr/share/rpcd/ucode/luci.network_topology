@@ -1,7 +1,7 @@
 // Read-only network topology RPCD helper (bridge FDB + kernel default routes).
 // Adapted from luci-theme-carbon's luci.carbon_topology (Apache-2.0).
 //
-// ubus object luci.outline_topology, loaded by rpcd-mod-ucode:
+// ubus object luci.network_topology, loaded by rpcd-mod-ucode:
 //   wired  - hosts learned by Linux bridges (RTM_GETNEIGH AF_BRIDGE) with sysfs
 //            brforward flood guard (FDB_LIMIT=4096) and 30 s signature cache,
 //            plus swconfig switch_vlan mapping from /etc/board.json & network UCI.
@@ -389,4 +389,4 @@ const methods = {
 	}
 };
 
-return { 'luci.outline_topology': methods };
+return { 'luci.network_topology': methods };

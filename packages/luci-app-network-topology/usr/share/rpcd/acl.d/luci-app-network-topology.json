@@ -1,6 +1,6 @@
 {
-	"luci-app-outline-topology": {
-		"description": "Outline Topology Dashboard: read-only network topology and discovered client telemetry",
+	"luci-app-network-topology": {
+		"description": "Network Topology Dashboard: read-only network topology and discovered client telemetry",
 		"read": {
 			"cgi-io": [ "exec" ],
 			"ubus": {
@@ -9,7 +9,7 @@
 				"network.device": [ "status" ],
 				"network.wireless": [ "status" ],
 				"iwinfo": [ "assoclist" ],
-				"luci.outline_topology": [ "wired", "routes" ],
+				"luci.network_topology": [ "wired", "routes" ],
 				"luci-rpc": [ "getDHCPLeases", "getNetworkDevices", "getHostHints", "getWirelessDevices" ],
 				"file": [ "list" ],
 				"uci": [ "get" ]

@@ -7,7 +7,7 @@
 			"path": "status/network-topology"
 		},
 		"depends": {
-			"acl": [ "luci-app-outline-topology" ]
+			"acl": [ "luci-app-network-topology" ]
 		}
 	}
 }

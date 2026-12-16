@@ -1,5 +1,5 @@
 /*
- * Brand & OUI recognition data for Outline Network Topology.
+ * Brand & OUI recognition data for LuCI Network Topology.
  * Brand glyphs: Simple Icons 16.37.0 (CC0 1.0).
  * MAC prefixes: IEEE Registration Authority MA-L registry.
  * Adapted from luci-theme-carbon (Apache-2.0).

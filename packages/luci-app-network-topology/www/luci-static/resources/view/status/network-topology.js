@@ -1,10 +1,10 @@
 /*
- * Outline Network Topology Dashboard — LuCI View (Status -> Network Topology).
- * Thin view wrapper around the shared outline-topology.dashboard controller.
+ * LuCI Network Topology Dashboard — LuCI View (Status -> Network Topology).
+ * Thin view wrapper around the shared network-topology.dashboard controller.
  */
 'use strict';
 'require view';
-'require outline-topology.dashboard as dash';
+'require network-topology.dashboard as dash';
 
 return view.extend({
 	handleSaveApply: null,
