@@ -62,6 +62,7 @@ Install the packages you want individually. For example,
 - `luci-app-vantage-aps` — Vantage paired access point monitoring add-on (depends on `luci-app-vantage`)
 - `luci-app-vantage-traffic` — Vantage experimental per-device traffic add-on (depends on `luci-app-vantage`)
 - `luci-app-vantage-tailscale` — Vantage read-only Tailscale status tile add-on (depends on `luci-app-vantage`)
+- `luci-theme-consola` — Consola UniFi-inspired theme and live dashboard
 - `pangolin-cli` — Pangolin CLI and site connector
 
 ## Start Pangolin CLI
@@ -128,6 +129,8 @@ backup contains the site secret.
 - **luci-theme-vantage** / **luci-app-vantage** (and its `-aps`, `-traffic`, and
   `-tailscale` add-ons) provide the Vantage LuCI theme and live dashboard by
   anothaDev. [Upstream repository](https://github.com/anothaDev/luci-theme-vantage)
+- **luci-theme-consola** is a UniFi-inspired LuCI theme and live dashboard by
+  Alexeiare21. [Upstream repository](https://github.com/Alexeiare21/luci-theme-consola)
 - **pangolin-cli** repackages the upstream Linux binaries.
   [Release and source](https://github.com/fosrl/cli/releases/tag/0.23.0)
 
