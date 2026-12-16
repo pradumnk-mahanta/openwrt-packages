@@ -75,6 +75,10 @@
 .ot-topo-root .ot-mono { font-family: var(--ot-mono-font); font-size: 12px; letter-spacing: -0.01em; }
 
 /* ── Sections & hairline cards (ChatGPT Settings rhythm) ── */
+.ot-topo-root.ot-topo-embedded { width: 100%; min-width: 0; }
+.ot-topo-root.ot-topo-embedded .ot-section { margin-bottom: 1.5rem; }
+.ot-topo-root.ot-topo-embedded .ot-section:last-child { margin-bottom: 0; }
+
 .ot-section { margin-bottom: 2rem; }
 .ot-section:last-child { margin-bottom: 0; }
 
