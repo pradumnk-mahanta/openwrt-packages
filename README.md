@@ -61,7 +61,7 @@ Install the packages you want individually. For example,
 - `luci-app-vantage` — Vantage live dashboard and firewall overview
 - `luci-app-vantage-aps` — Vantage paired access point monitoring add-on (depends on `luci-app-vantage`)
 - `luci-app-vantage-traffic` — Vantage experimental per-device traffic add-on (depends on `luci-app-vantage`)
-- `luci-app-outline-topology` — Outline-styled interactive network topology and discovered devices dashboard (plus optional `luci-mod-dashboard` tab widget)
+- `luci-app-network-topology` — Interactive network topology and discovered devices dashboard for LuCI (with `luci-mod-dashboard` tab widget)
 - `luci-app-vantage-tailscale` — Vantage read-only Tailscale status tile add-on (depends on `luci-app-vantage`)
 - `luci-theme-consola` — Consola UniFi-inspired theme and live dashboard
 - `pangolin-cli` — Pangolin CLI and site connector
@@ -82,7 +82,7 @@ Add these shell assignments using your existing Newt site ID and secret.
 ```sh
 SITE_ID='replace-with-site-id'
 SITE_SECRET='replace-with-site-secret'
-PANGOLIN_ENDPOINT='https://pangolin.itryto.win'
+PANGOLIN_ENDPOINT='https://pangolin.example.com'
 ```
 
 
@@ -112,27 +112,15 @@ backup contains the site secret.
 
 ## Upstream projects
 
-- **mwan3** is the nftables port maintained by Ian Cooper (dl12345), based on
-  OpenWrt's MultiWAN manager. [Upstream repository](https://github.com/dl12345/mwan3)
-- **luci-app-mwan3** is the LuCI frontend for the nftables port.
-  [Upstream repository](https://github.com/dl12345/luci-app-mwan3)
-- **luci-app-topologifi** is a live network topology map for LuCI by d1-m4ss.
-  [Upstream repository](https://github.com/d1-m4ss/topologifi)
-- **luci-theme-fluent** is the Fluent 2-inspired LuCI theme by LazuliKao.
-  [Upstream repository](https://github.com/LazuliKao/luci-theme-fluent)
-- **luci-theme-uniwrt** / **luci-theme-uniwrt-full** provide the UniFi-inspired
-  UniWRT Portal LuCI theme and optional Traffic Map add-on by ox1d3x3.
-  [Upstream repository](https://github.com/ox1d3x3/uniwrt-luci)
-- **luci-theme-carbon** is the glass-style LuCI theme by mrjoechen.
-  [Upstream repository](https://github.com/mrjoechen/luci-theme-carbon)
-- **luci-theme-outline** is the ChatGPT-style LuCI theme by tickcount.
-  [Upstream repository](https://github.com/tickcount/luci-theme-outline)
-- **luci-theme-vantage** / **luci-app-vantage** (and its `-aps`, `-traffic`, and
-  `-tailscale` add-ons) provide the Vantage LuCI theme and live dashboard by
-  anothaDev. [Upstream repository](https://github.com/anothaDev/luci-theme-vantage)
-- **luci-theme-consola** is a UniFi-inspired LuCI theme and live dashboard by
-  Alexeiare21. [Upstream repository](https://github.com/Alexeiare21/luci-theme-consola)
-- **pangolin-cli** repackages the upstream Linux binaries.
-  [Release and source](https://github.com/fosrl/cli/releases/tag/0.23.0)
-
-The feed setup was inspired by [UnTangled](https://github.com/bidhata/untangled#readme).
+| Package(s) | Author | Description | Upstream |
+| :--- | :--- | :--- | :--- |
+| `mwan3` | `dl12345` | MultiWAN manager (nftables port) | [dl12345/mwan3](https://github.com/dl12345/mwan3) |
+| `luci-app-mwan3` | `dl12345` | LuCI frontend for the nftables `mwan3` port | [dl12345/luci-app-mwan3](https://github.com/dl12345/luci-app-mwan3) |
+| `luci-app-topologifi` | `d1-m4ss` | Live network topology map for LuCI | [d1-m4ss/topologifi](https://github.com/d1-m4ss/topologifi) |
+| `luci-theme-fluent` | `LazuliKao` | Fluent 2-inspired LuCI theme | [LazuliKao/luci-theme-fluent](https://github.com/LazuliKao/luci-theme-fluent) |
+| `luci-theme-uniwrt` / `luci-theme-uniwrt-full` | `ox1d3x3` | UniFi-inspired UniWRT Portal theme and optional Traffic Map add-on | [ox1d3x3/uniwrt-luci](https://github.com/ox1d3x3/uniwrt-luci) |
+| `luci-theme-carbon` | `mrjoechen` | Glass-style LuCI theme (also topology model & device branding inspiration for `luci-app-network-topology`) | [mrjoechen/luci-theme-carbon](https://github.com/mrjoechen/luci-theme-carbon) |
+| `luci-theme-outline` | `tickcount` | ChatGPT-style LuCI theme | [tickcount/luci-theme-outline](https://github.com/tickcount/luci-theme-outline) |
+| `luci-theme-vantage` / `luci-app-vantage` (`-aps`, `-traffic`, `-tailscale`) | `anothaDev` | Vantage LuCI theme, live dashboard, and add-on tiles | [anothaDev/luci-theme-vantage](https://github.com/anothaDev/luci-theme-vantage) |
+| `luci-theme-consola` | `Alexeiare21` | UniFi-inspired LuCI theme and live dashboard | [Alexeiare21/luci-theme-consola](https://github.com/Alexeiare21/luci-theme-consola) |
+| `pangolin-cli` | `fosrl` | Repackaged upstream Pangolin Linux binaries (`v0.23.0`) | [fosrl/cli](https://github.com/fosrl/cli/releases/tag/0.23.0) |

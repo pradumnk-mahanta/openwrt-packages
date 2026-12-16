@@ -1,21 +1,21 @@
 /*
- * Shared controller, RPC data layer, and UI bindings for Outline Network
- * Topology (used by Status -> Network Topology and the LuCI Dashboard widget).
+ * Shared controller, RPC data layer, and UI bindings for LuCI Network Topology
+ * (used by Status -> Network Topology and the LuCI Dashboard widget).
  */
 'use strict';
 'require baseclass';
 'require rpc';
 'require fs';
 'require poll';
-'require outline-topology.topology as topo';
-'require outline-topology.brands as brands';
+'require network-topology.topology as topo';
+'require network-topology.brands as brands';
 
 const callBoard = rpc.declare({ object: 'system', method: 'board', expect: { '': {} } });
 const callInfo = rpc.declare({ object: 'system', method: 'info', expect: { '': {} } });
 const callIfaces = rpc.declare({ object: 'network.interface', method: 'dump', expect: { 'interface': [] } });
 const callAllDevices = rpc.declare({ object: 'network.device', method: 'status', expect: { '': {} } });
-const callTopoWired = rpc.declare({ object: 'luci.outline_topology', method: 'wired', expect: { '': {} }, reject: true, nobatch: true });
-const callTopoRoutes = rpc.declare({ object: 'luci.outline_topology', method: 'routes', expect: { '': {} }, reject: true, nobatch: true });
+const callTopoWired = rpc.declare({ object: 'luci.network_topology', method: 'wired', expect: { '': {} }, reject: true, nobatch: true });
+const callTopoRoutes = rpc.declare({ object: 'luci.network_topology', method: 'routes', expect: { '': {} }, reject: true, nobatch: true });
 const callLeases = rpc.declare({ object: 'luci-rpc', method: 'getDHCPLeases', expect: { '': {} } });
 const callLuciWireless = rpc.declare({ object: 'luci-rpc', method: 'getWirelessDevices', reject: true });
 const callWireless = rpc.declare({ object: 'network.wireless', method: 'status', reject: true });
@@ -38,13 +38,13 @@ const TYPE_LABEL = {
 const TYPE_GLYPH = { game: 'gamepad' };
 const AVATAR_COLORS = ['blue', 'green', 'orange', 'purple', 'teal', 'indigo', 'pink'];
 const PALETTE_VARS = {
-	blue: 'var(--ot-blue)',
-	green: 'var(--ot-green)',
-	orange: 'var(--ot-orange)',
-	purple: 'var(--ot-purple)',
-	teal: 'var(--ot-teal)',
-	indigo: 'var(--ot-accent)',
-	pink: 'var(--ot-red)'
+	blue: 'var(--nt-blue)',
+	green: 'var(--nt-green)',
+	orange: 'var(--nt-orange)',
+	purple: 'var(--nt-purple)',
+	teal: 'var(--nt-teal)',
+	indigo: 'var(--nt-accent)',
+	pink: 'var(--nt-red)'
 };
 const TOPO_UNAVAIL_CODES = [3, 4, 6, -32000, -32002];
 const TOPO_UNAVAIL_RE = /ubus code [346]\b|error -3200[02]\b|denied|not found/i;
@@ -128,8 +128,8 @@ function makeNlbwReader() {
 
 function cssAssetUrl() {
 	const base = (typeof L !== 'undefined' && typeof L.resource === 'function')
-		? L.resource('outline-topology/topology.css')
-		: (((typeof L !== 'undefined' && L.env && L.env.resource) || '/luci-static/resources') + '/outline-topology/topology.css');
+		? L.resource('network-topology/topology.css')
+		: (((typeof L !== 'undefined' && L.env && L.env.resource) || '/luci-static/resources') + '/network-topology/topology.css');
 	const ver = (typeof L !== 'undefined' && L.env && L.env.resource_version) ? ('?v=' + encodeURIComponent(L.env.resource_version)) : '';
 	return base + ver;
 }
@@ -153,22 +153,22 @@ function deviceAvatar(d, id) {
 	const h = topo.h, t = topo.t, esc = topo.esc, icon = topo.icon;
 	const b = id.brand;
 	if (b) {
-		const cls = 'ot-avatar ot-avatar-brand' + (b.inv ? ' inv' : '');
+		const cls = 'nt-avatar nt-avatar-brand' + (b.inv ? ' inv' : '');
 		const style = b.bg ? '--c:' + b.bg + (b.fg ? ';--f:' + b.fg : '') : (b.fg ? '--f:' + b.fg : null);
 		let inner;
-		if (b.p) inner = '<svg class="ot-logo" viewBox="0 0 24 24" aria-hidden="true"><path d="' + esc(b.p) + '"/></svg>';
+		if (b.p) inner = '<svg class="nt-logo" viewBox="0 0 24 24" aria-hidden="true"><path d="' + esc(b.p) + '"/></svg>';
 		else if (b.m) inner = '<b>' + esc(b.m) + '</b>';
 		else inner = icon(TYPE_GLYPH[b.g] || b.g);
 		return h('span', { class: cls, style, title: b.n, html: inner });
 	}
 	if (id.type)
-		return h('span', { class: 'ot-avatar ot-type', title: t(TYPE_LABEL[id.type]), html: icon(TYPE_GLYPH[id.type] || id.type) });
+		return h('span', { class: 'nt-avatar nt-type', title: t(TYPE_LABEL[id.type]), html: icon(TYPE_GLYPH[id.type] || id.type) });
 
 	const host = topo.cleanHostname(d.hostname);
 	const key = (d.macaddr || host || '').toLowerCase();
 	const color = PALETTE_VARS[AVATAR_COLORS[hashStr(key) % AVATAR_COLORS.length]];
 	const ch = host ? Array.from(host)[0] : null;
-	return h('span', { class: 'ot-avatar', style: '--c:' + color, html: ch ? esc(ch) : icon('laptop') });
+	return h('span', { class: 'nt-avatar', style: '--c:' + color, html: ch ? esc(ch) : icon('laptop') });
 }
 
 const fetchWireless = () => callLuciWireless().then(parseWireless).catch(() => callWireless().then(parseWireless));
@@ -370,7 +370,7 @@ function createController(initial, opts) {
 
 	/* ---- Root DOM ---- */
 	const cssHref = initial.cssUrl || cssAssetUrl();
-	const root = h('div', { class: 'ot-topo-root' + (embedded ? ' ot-topo-embedded' : '') }, [
+	const root = h('div', { class: 'nt-topo-root' + (embedded ? ' nt-topo-embedded' : '') }, [
 		h('link', { rel: 'stylesheet', href: cssHref }),
 		embedded ? null : h('h2', { name: 'content', text: t('Network Topology') }),
 		embedded ? null : h('p', { class: 'cbi-map-descr', text: t('Live gateway path, wireless radios, wired ports, and connected clients.') })
@@ -385,23 +385,23 @@ function createController(initial, opts) {
 	root.appendChild(topoPanel.el);
 
 	/* ---- Discovered Devices Section ---- */
-	const clientCountEl = h('span', { class: 'ot-count' });
-	const manageLink = h('a', { class: 'ot-link-btn', href: urls.devices, text: t('Manage') });
+	const clientCountEl = h('span', { class: 'nt-count' });
+	const manageLink = h('a', { class: 'nt-link-btn', href: urls.devices, text: t('Manage') });
 
-	const filterChipText = h('span', { class: 'ot-filter-chip-text' });
+	const filterChipText = h('span', { class: 'nt-filter-chip-text' });
 	const filterChip = h('button', {
 		type: 'button',
-		class: 'ot-filter-chip',
+		class: 'nt-filter-chip',
 		'aria-label': t('Clear filter'),
 		title: t('Clear filter')
 	}, [
 		filterChipText,
-		h('span', { class: 'ot-filter-chip-x', html: icon('close') })
+		h('span', { class: 'nt-filter-chip-x', html: icon('close') })
 	]);
-	const filterBar = h('div', { class: 'ot-filter-bar hidden' }, [filterChip]);
+	const filterBar = h('div', { class: 'nt-filter-bar hidden' }, [filterChip]);
 
 	const segButtons = [];
-	const segGroup = h('div', { class: 'ot-seg', role: 'radiogroup', 'aria-label': t('Device connection filter') });
+	const segGroup = h('div', { class: 'nt-seg', role: 'radiogroup', 'aria-label': t('Device connection filter') });
 	[
 		{ id: 'all', label: t('All') },
 		{ id: 'wifi', label: t('Wi-Fi') },
@@ -409,7 +409,7 @@ function createController(initial, opts) {
 	].forEach((opt) => {
 		const b = h('button', {
 			type: 'button',
-			class: 'ot-seg-btn' + (opt.id === st.scopeFilter ? ' is-active' : ''),
+			class: 'nt-seg-btn' + (opt.id === st.scopeFilter ? ' is-active' : ''),
 			role: 'radio',
 			'aria-checked': opt.id === st.scopeFilter ? 'true' : 'false',
 			text: opt.label
@@ -435,12 +435,12 @@ function createController(initial, opts) {
 
 	const searchInput = h('input', {
 		type: 'search',
-		class: 'ot-search-input',
+		class: 'cbi-input-text nt-search-input',
 		placeholder: t('Filter by name, IP, or MAC…'),
 		'aria-label': t('Filter devices')
 	});
-	const searchWrap = h('div', { class: 'ot-search-box' }, [
-		h('span', { class: 'ot-search-ico', html: icon('search') }),
+	const searchWrap = h('div', { class: 'nt-search-box' }, [
+		h('span', { class: 'nt-search-ico', html: icon('search') }),
 		searchInput
 	]);
 	searchInput.addEventListener('input', () => {
@@ -457,22 +457,22 @@ function createController(initial, opts) {
 	});
 
 	const rateNote = h('p', {
-		class: 'ot-device-rate-note hidden',
+		class: 'nt-device-rate-note hidden',
 		title: t('Device speeds use existing traffic statistics. Only traffic observed by this router is included.')
 	});
-	const clientList = h('ul', { class: 'ot-list' });
-	const moreBtn = h('button', { type: 'button', class: 'ot-more hidden' });
+	const clientList = h('ul', { class: 'nt-list' });
+	const moreBtn = h('button', { type: 'button', class: 'cbi-button nt-more hidden' });
 	moreBtn.addEventListener('click', () => { st.showAll = !st.showAll; paintClients(); });
 
-	const clientsCard = h('div', { class: 'ot-card ot-clients' }, [
-		h('div', { class: 'ot-clients-bar' }, [segGroup, searchWrap]),
+	const clientsCard = h('div', { class: 'cbi-section-node nt-card nt-clients' }, [
+		h('div', { class: 'nt-clients-bar' }, [segGroup, searchWrap]),
 		filterBar,
 		rateNote,
 		clientList,
 		moreBtn
 	]);
-	const clientsSection = h('section', { class: 'ot-section ot-clients-section' }, [
-		h('div', { class: 'ot-section-head' }, [
+	const clientsSection = h('section', { class: 'cbi-section nt-section nt-clients-section' }, [
+		h('div', { class: 'nt-section-head' }, [
 			h('h3', null, [
 				h('span', { text: t('Discovered Devices'), title: t('May include offline devices.') }),
 				clientCountEl
@@ -528,9 +528,9 @@ function createController(initial, opts) {
 		if (typeof clientsCard.scrollIntoView === 'function')
 			clientsCard.scrollIntoView({ behavior: reducedMotion() ? 'auto' : 'smooth', block: 'nearest' });
 		if (!reducedMotion()) {
-			clientsCard.classList.remove('ot-card-flash');
+			clientsCard.classList.remove('nt-card-flash');
 			void clientsCard.offsetWidth;
-			clientsCard.classList.add('ot-card-flash');
+			clientsCard.classList.add('nt-card-flash');
 		}
 	}
 
@@ -562,7 +562,7 @@ function createController(initial, opts) {
 
 		if (!list) {
 			clientCountEl.textContent = '';
-			clientList.appendChild(h('li', { class: 'ot-empty', text: t('Unavailable') }));
+			clientList.appendChild(h('li', { class: 'nt-empty', text: t('Unavailable') }));
 			moreBtn.classList.add('hidden');
 			return;
 		}
@@ -572,10 +572,10 @@ function createController(initial, opts) {
 		clientCountEl.textContent = activeFilter ? filtered.length + ' / ' + list.length : String(list.length);
 
 		if (!list.length) {
-			clientList.appendChild(h('li', { class: 'ot-empty', text: t('No devices yet') }));
+			clientList.appendChild(h('li', { class: 'nt-empty', text: t('No devices yet') }));
 		}
 		else if (activeFilter && !filtered.length) {
-			const showAllBtn = h('button', { type: 'button', class: 'ot-link-btn ot-topo-all-btn', text: t('Show all devices') });
+			const showAllBtn = h('button', { type: 'button', class: 'nt-link-btn nt-topo-all-btn', text: t('Show all devices') });
 			showAllBtn.addEventListener('click', () => {
 				st.clientFilter = null;
 				st.scopeFilter = 'all';
@@ -585,7 +585,7 @@ function createController(initial, opts) {
 				syncSegments();
 				paintClients();
 			});
-			clientList.appendChild(h('li', { class: 'ot-empty ot-empty-action' }, [
+			clientList.appendChild(h('li', { class: 'nt-empty nt-empty-action' }, [
 				h('span', { text: t('No matching devices') }),
 				showAllBtn
 			]));
@@ -608,32 +608,32 @@ function createController(initial, opts) {
 			else if (d.active && !d.wifi) lease = t('Neighbor entry');
 
 			const wifiText = d.wifi ? [d.wifi.band, d.wifi.signal != null ? d.wifi.signal + ' dBm' : null].filter(Boolean).join(' · ') : '';
-			const down = h('span', { class: 'ot-device-rate', title: t('Download') });
-			const up = h('span', { class: 'ot-device-rate', title: t('Upload') });
-			const speeds = h('span', { class: 'ot-device-rates hidden' }, [down, up]);
+			const down = h('span', { class: 'nt-device-rate', title: t('Download') });
+			const up = h('span', { class: 'nt-device-rate', title: t('Upload') });
+			const speeds = h('span', { class: 'nt-device-rates hidden' }, [down, up]);
 			rateNodes.set(d.macaddr, { row: speeds, down, up });
 
-			clientList.appendChild(h('li', { class: 'ot-list-item' }, [
+			clientList.appendChild(h('li', { class: 'nt-list-item' }, [
 				deviceAvatar(d, id),
-				h('div', { class: 'ot-list-main' }, [
-					h('span', { class: 'ot-list-title', text: name }),
-					h('span', { class: 'ot-list-sub' }, [
-						kind ? h('span', { class: 'ot-kind', text: kind }) : null,
-						h('span', { class: 'ot-mono', text: d.ipaddr || d.ip6addr || '' })
+				h('div', { class: 'nt-list-main' }, [
+					h('span', { class: 'nt-list-title', text: name }),
+					h('span', { class: 'nt-list-sub' }, [
+						kind ? h('span', { class: 'nt-kind', text: kind }) : null,
+						h('span', { class: 'nt-mono', text: d.ipaddr || d.ip6addr || '' })
 					]),
 					speeds
 				]),
-				h('div', { class: 'ot-list-aside' }, [
-					h('span', { class: 'ot-mono ot-hide-sm', text: (d.macaddr || '').toUpperCase() }),
-					h('span', { class: 'ot-tag-row' }, [
+				h('div', { class: 'nt-list-aside' }, [
+					h('span', { class: 'nt-mono nt-hide-sm', text: (d.macaddr || '').toUpperCase() }),
+					h('span', { class: 'nt-tag-row' }, [
 						d.wifi ? h('span', {
-							class: 'ot-tag ot-tag-wifi',
+							class: 'nt-tag nt-tag-wifi',
 							title: t('Connected over Wi-Fi') + (wifiText ? ' · ' + wifiText : ''),
-							html: icon('wifi') + '<span class="ot-tag-text">' + topo.esc(wifiText || t('Wi-Fi')) + '</span>'
+							html: icon('wifi') + '<span class="nt-tag-text">' + topo.esc(wifiText || t('Wi-Fi')) + '</span>'
 						}) : null,
-						(!d.wifi && d.port) ? h('span', { class: 'ot-tag ot-mono', text: d.port }) : null,
-						id.priv ? h('span', { class: 'ot-tag', title: t('Randomised MAC address'), text: t('Private') }) : null,
-						lease ? h('span', { class: 'ot-device-source', text: lease }) : null
+						(!d.wifi && d.port) ? h('span', { class: 'nt-tag nt-mono', text: d.port }) : null,
+						id.priv ? h('span', { class: 'nt-tag', title: t('Randomised MAC address'), text: t('Private') }) : null,
+						lease ? h('span', { class: 'nt-device-source', text: lease }) : null
 					])
 				])
 			]));

@@ -1,9 +1,9 @@
 /*
- * Outline Network Topology — topology model, SVG wire geometry, HiDPI Canvas
- * optical-fiber flow beams, device discovery merge, and Outline-themed panel.
+ * LuCI Network Topology — topology model, SVG wire geometry, HiDPI Canvas
+ * optical-fiber flow beams, device discovery merge, and theme-aware panel.
  *
  * Topology model & flow mechanics adapted from luci-theme-carbon (Apache-2.0);
- * visual tokens & components follow luci-theme-outline (ChatGPT Settings style).
+ * inherits active LuCI theme CSS variables and structure with self-contained fallbacks.
  */
 'use strict';
 'require baseclass';
@@ -1623,18 +1623,18 @@ const topologyWires = {
 };
 
 /* ------------------------------------------------------------------
- * Outline Network Topology Panel renderer
+ * LuCI Network Topology Panel renderer
  * ------------------------------------------------------------------ */
 const SVGNS = 'http://www.w3.org/2000/svg';
 const COLORS = {
-	accent: 'var(--ot-accent)',
-	blue: 'var(--ot-blue)',
-	green: 'var(--ot-green)',
-	teal: 'var(--ot-teal)',
-	purple: 'var(--ot-purple)',
-	orange: 'var(--ot-orange)',
-	red: 'var(--ot-red)',
-	gray: 'var(--ot-gray)'
+	accent: 'var(--nt-accent)',
+	blue: 'var(--nt-blue)',
+	green: 'var(--nt-green)',
+	teal: 'var(--nt-teal)',
+	purple: 'var(--nt-purple)',
+	orange: 'var(--nt-orange)',
+	red: 'var(--nt-red)',
+	gray: 'var(--nt-gray)'
 };
 const BAND_COLOR = { '2g': COLORS.green, '5g': COLORS.blue, '6g': COLORS.orange, '60g': COLORS.teal };
 const PROTO_LABEL = { static: N_('Static address'), dhcp: N_('DHCP client'), pppoe: N_('PPPoE'), none: N_('Unmanaged') };
@@ -1652,6 +1652,14 @@ const SAFE_DATA_IMAGE_RE = /^data:image\/(png|jpe?g|gif|webp|avif|svg\+xml)[;,]/
 const UNSAFE_LOGO_SCHEME_RE = /^(?:javascript|vbscript):/i;
 const DATA_SCHEME_RE = /^data:/i;
 
+function parseRgbOpaque(str) {
+	if (typeof str !== 'string') return null;
+	const m = /^rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:\s*[,/]\s*([\d.]+))?\s*\)$/i.exec(str.trim());
+	if (!m) return null;
+	const a = m[4] == null ? 1 : +m[4];
+	return a > 0.2 ? [+m[1], +m[2], +m[3]] : null;
+}
+
 function isDarkMode() {
 	if (typeof document === 'undefined') return false;
 	const root = document.documentElement;
@@ -1660,6 +1668,20 @@ function isDarkMode() {
 	if (attr === 'true') return true;
 	if (attr === 'false') return false;
 	if (root.getAttribute('data-theme') === 'dark') return true;
+	if ((root.classList && root.classList.contains('dark')) || (document.body && document.body.classList && document.body.classList.contains('dark')))
+		return true;
+	if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+		const targets = [document.body, root];
+		for (let i = 0; i < targets.length; i++) {
+			const el = targets[i];
+			if (!el) continue;
+			try {
+				const rgb = parseRgbOpaque(window.getComputedStyle(el).backgroundColor);
+				if (rgb) return (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]) < 128;
+			}
+			catch (e) { /* fallback */ }
+		}
+	}
 	return !!(typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
 }
 
@@ -1730,37 +1752,37 @@ function TopologyPanel(opts) {
 	this._laidOut = false;
 	this._destroyed = false;
 
-	this.countEl = h('span', { class: 'ot-count' });
-	this.legendEl = h('span', { class: 'ot-topo-legend', 'aria-hidden': 'true' }, [
-		h('span', { class: 'ot-topo-leg is-down' }, [
-			h('span', { class: 'ot-topo-leg-bar' }),
+	this.countEl = h('span', { class: 'nt-count' });
+	this.legendEl = h('span', { class: 'nt-topo-legend', 'aria-hidden': 'true' }, [
+		h('span', { class: 'nt-topo-leg is-down' }, [
+			h('span', { class: 'nt-topo-leg-bar' }),
 			h('span', { text: t('Download') })
 		]),
-		h('span', { class: 'ot-topo-leg is-up' }, [
-			h('span', { class: 'ot-topo-leg-bar' }),
+		h('span', { class: 'nt-topo-leg is-up' }, [
+			h('span', { class: 'nt-topo-leg-bar' }),
 			h('span', { text: t('Upload') })
 		])
 	]);
-	this.statusEl = h('span', { class: 'ot-pill sm off', text: '…' });
-	this.viewAllBtn = h('button', { type: 'button', class: 'ot-link-btn ot-topo-all-btn', text: t('View devices') });
+	this.statusEl = h('span', { class: 'nt-pill sm off', text: '…' });
+	this.viewAllBtn = h('button', { type: 'button', class: 'nt-link-btn nt-topo-all-btn', text: t('View devices') });
 	this.viewAllBtn.addEventListener('click', () => this.onFilter(null));
 
-	this.svg = svgEl('svg', { class: 'ot-topo-wires', 'aria-hidden': 'true', focusable: 'false' });
-	this.wireLayer = svgEl('g', { class: 'ot-topo-wire-layer' });
-	this.pinLayer = svgEl('g', { class: 'ot-topo-pin-layer' });
+	this.svg = svgEl('svg', { class: 'nt-topo-wires', 'aria-hidden': 'true', focusable: 'false' });
+	this.wireLayer = svgEl('g', { class: 'nt-topo-wire-layer' });
+	this.pinLayer = svgEl('g', { class: 'nt-topo-pin-layer' });
 	this.svg.appendChild(this.wireLayer);
 	this.svg.appendChild(this.pinLayer);
-	this.canvas = h('canvas', { class: 'ot-topo-flows', 'aria-hidden': 'true' });
+	this.canvas = h('canvas', { class: 'nt-topo-flows', 'aria-hidden': 'true' });
 	this.ctx = typeof this.canvas.getContext === 'function' ? this.canvas.getContext('2d') : null;
-	this.grid = h('div', { class: 'ot-topo-grid' });
-	this.stage = h('div', { class: 'ot-topo-stage' }, [this.svg, this.canvas, this.grid]);
+	this.grid = h('div', { class: 'nt-topo-grid' });
+	this.stage = h('div', { class: 'nt-topo-stage' }, [this.svg, this.canvas, this.grid]);
 
-	this.el = h('section', { class: 'ot-section ot-topology-section', 'data-panel-key': 'topology' }, [
-		h('div', { class: 'ot-section-head' }, [
+	this.el = h('section', { class: 'cbi-section nt-section nt-topology-section', 'data-panel-key': 'topology' }, [
+		h('div', { class: 'nt-section-head' }, [
 			h('h3', null, [t('Network Topology'), this.countEl]),
-			h('div', { class: 'ot-topo-head-aside' }, [this.legendEl, this.statusEl, this.viewAllBtn])
+			h('div', { class: 'nt-topo-head-aside' }, [this.legendEl, this.statusEl, this.viewAllBtn])
 		]),
-		h('div', { class: 'ot-card ot-topology' }, [this.stage])
+		h('div', { class: 'cbi-section-node nt-card nt-topology' }, [this.stage])
 	]);
 
 	this._onVis = () => {
@@ -1802,7 +1824,9 @@ function TopologyPanel(opts) {
 			this._paletteKey = '';
 			if (this._laidOut) this.paintWireState();
 		});
-		this._mo.observe(document.documentElement, { attributes: true, attributeFilter: ['data-darkmode', 'data-theme', 'style'] });
+		const moOpts = { attributes: true, attributeFilter: ['data-darkmode', 'data-theme', 'class', 'style'] };
+		this._mo.observe(document.documentElement, moOpts);
+		if (document.body) this._mo.observe(document.body, moOpts);
 		const appStyle = document.getElementById ? document.getElementById('outline-appearance') : null;
 		if (appStyle) this._mo.observe(appStyle, { childList: true, characterData: true, subtree: true });
 	}
@@ -1824,7 +1848,7 @@ TopologyPanel.prototype.render = function (model) {
 		this.wireRaf = 0;
 		this._laidOut = false;
 		this.countEl.textContent = '';
-		this.statusEl.className = 'ot-pill sm off';
+		this.statusEl.className = 'nt-pill sm off';
 		this.statusEl.textContent = '…';
 		return;
 	}
@@ -1853,15 +1877,15 @@ TopologyPanel.prototype.buildSkeleton = function (m) {
 	const n = { extra: [], radios: [], wiredPorts: [], activePortPills: [], networks: [] };
 
 	// 1. Left column: primary uplink + optional extra WAN lines
-	n.gwKicker = h('span', { class: 'ot-topo-kicker' });
-	n.gwTag = h('span', { class: 'ot-topo-tag hidden' });
-	n.gwTitle = h('span', { class: 'ot-topo-title ot-mono' });
-	n.gwSub = h('span', { class: 'ot-topo-sub' });
-	n.gwIco = h('span', { class: 'ot-ico', style: '--c:' + COLORS.green, html: icon('globe') });
-	n.gw = h('button', { type: 'button', class: 'ot-topo-node ot-topo-gw' }, [
+	n.gwKicker = h('span', { class: 'nt-topo-kicker' });
+	n.gwTag = h('span', { class: 'nt-topo-tag hidden' });
+	n.gwTitle = h('span', { class: 'nt-topo-title nt-mono' });
+	n.gwSub = h('span', { class: 'nt-topo-sub' });
+	n.gwIco = h('span', { class: 'nt-ico', style: '--c:' + COLORS.green, html: icon('globe') });
+	n.gw = h('button', { type: 'button', class: 'nt-topo-node nt-topo-gw' }, [
 		n.gwIco,
-		h('span', { class: 'ot-topo-body' }, [
-			h('span', { class: 'ot-topo-kicker-row' }, [n.gwKicker, n.gwTag]),
+		h('span', { class: 'nt-topo-body' }, [
+			h('span', { class: 'nt-topo-kicker-row' }, [n.gwKicker, n.gwTag]),
 			n.gwTitle,
 			n.gwSub
 		])
@@ -1870,78 +1894,78 @@ TopologyPanel.prototype.buildSkeleton = function (m) {
 
 	const upColChildren = [n.gw];
 	if (m.uplinks.length > 1 || m.overflowUplinks > 0) {
-		const extraWrap = h('div', { class: 'ot-topo-extras' });
+		const extraWrap = h('div', { class: 'nt-topo-extras' });
 		m.uplinks.slice(1).forEach((u) => {
 			const en = {
 				iface: u.iface,
-				kicker: h('span', { class: 'ot-topo-kicker' }),
-				title: h('span', { class: 'ot-topo-title ot-mono' }),
-				sub: h('span', { class: 'ot-topo-sub ot-mono' })
+				kicker: h('span', { class: 'nt-topo-kicker' }),
+				title: h('span', { class: 'nt-topo-title nt-mono' }),
+				sub: h('span', { class: 'nt-topo-sub nt-mono' })
 			};
-			en.el = h('button', { type: 'button', class: 'ot-topo-node ot-topo-extra' }, [
-				h('span', { class: 'ot-ico', style: '--c:' + COLORS.teal, html: icon('globe') }),
-				h('span', { class: 'ot-topo-body' }, [en.kicker, en.title, en.sub])
+			en.el = h('button', { type: 'button', class: 'nt-topo-node nt-topo-extra' }, [
+				h('span', { class: 'nt-ico', style: '--c:' + COLORS.teal, html: icon('globe') }),
+				h('span', { class: 'nt-topo-body' }, [en.kicker, en.title, en.sub])
 			]);
 			en.el.addEventListener('click', () => this.onNavigate('network'));
 			n.extra.push(en);
 			extraWrap.appendChild(en.el);
 		});
 		if (m.overflowUplinks > 0) {
-			const moreWanBtn = h('button', { type: 'button', class: 'ot-topo-node ot-topo-extra ot-topo-extra-more', text: t('+%d more', m.overflowUplinks) });
+			const moreWanBtn = h('button', { type: 'button', class: 'nt-topo-node nt-topo-extra nt-topo-extra-more', text: t('+%d more', m.overflowUplinks) });
 			moreWanBtn.addEventListener('click', () => this.onNavigate('network'));
 			n.extraMore = moreWanBtn;
 			extraWrap.appendChild(moreWanBtn);
 		}
 		upColChildren.push(extraWrap);
 	}
-	const colUp = h('div', { class: 'ot-topo-col ot-topo-col-up' }, upColChildren);
+	const colUp = h('div', { class: 'nt-topo-col nt-topo-col-up' }, upColChildren);
 
 	// 2. Link capsule between primary uplink and router
-	n.dnVal = h('span', { class: 'ot-topo-rate ot-topo-dn ot-mono' });
-	n.upVal = h('span', { class: 'ot-topo-rate ot-topo-up ot-mono' });
-	n.linkMeta = h('span', { class: 'ot-topo-link-meta ot-mono' });
+	n.dnVal = h('span', { class: 'nt-topo-rate nt-topo-dn nt-mono' });
+	n.upVal = h('span', { class: 'nt-topo-rate nt-topo-up nt-mono' });
+	n.linkMeta = h('span', { class: 'nt-topo-link-meta nt-mono' });
 	n.tunnelText = h('span');
-	n.tunnelBadge = h('span', { class: 'ot-topo-tunnel hidden' }, [
-		h('span', { class: 'ot-topo-tunnel-ico', html: icon('lock') }),
+	n.tunnelBadge = h('span', { class: 'nt-topo-tunnel hidden' }, [
+		h('span', { class: 'nt-topo-tunnel-ico', html: icon('lock') }),
 		n.tunnelText
 	]);
-	n.link = h('div', { class: 'ot-topo-link' }, [
-		h('div', { class: 'ot-topo-rates' }, [n.dnVal, n.upVal]),
+	n.link = h('div', { class: 'nt-topo-link' }, [
+		h('div', { class: 'nt-topo-rates' }, [n.dnVal, n.upVal]),
 		n.linkMeta,
 		n.tunnelBadge
 	]);
-	const colLink = h('div', { class: 'ot-topo-col ot-topo-col-link' }, [n.link]);
+	const colLink = h('div', { class: 'nt-topo-col nt-topo-col-link' }, [n.link]);
 
 	// 3. Center hub: this router
-	n.routerIco = h('span', { class: 'ot-topo-logo' });
+	n.routerIco = h('span', { class: 'nt-topo-logo' });
 	n.routerLogoSrc = undefined;
 	syncRouterLogo(n);
-	n.rtTitle = h('span', { class: 'ot-topo-title' });
-	n.rtModel = h('span', { class: 'ot-topo-sub' });
-	n.rtIp = h('span', { class: 'ot-topo-sub ot-mono' });
-	n.rtUp = h('span', { class: 'ot-topo-sub' });
-	n.router = h('button', { type: 'button', class: 'ot-topo-node ot-topo-router' }, [
+	n.rtTitle = h('span', { class: 'nt-topo-title' });
+	n.rtModel = h('span', { class: 'nt-topo-sub' });
+	n.rtIp = h('span', { class: 'nt-topo-sub nt-mono' });
+	n.rtUp = h('span', { class: 'nt-topo-sub' });
+	n.router = h('button', { type: 'button', class: 'nt-topo-node nt-topo-router' }, [
 		n.routerIco,
-		h('span', { class: 'ot-topo-body' }, [n.rtTitle, n.rtModel, n.rtIp, n.rtUp])
+		h('span', { class: 'nt-topo-body' }, [n.rtTitle, n.rtModel, n.rtIp, n.rtUp])
 	]);
 	n.router.addEventListener('click', () => this.onNavigate('network'));
-	const colRouter = h('div', { class: 'ot-topo-col ot-topo-col-router' }, [n.router]);
+	const colRouter = h('div', { class: 'nt-topo-col nt-topo-col-router' }, [n.router]);
 
 	// 4. Right column: downstream branches
-	const branches = h('div', { class: 'ot-topo-branches' });
+	const branches = h('div', { class: 'nt-topo-branches' });
 
 	m.radios.forEach((r) => {
 		const rn = {
 			id: r.id,
 			bandKey: r.bandKey,
-			badge: h('span', { class: 'ot-band' + (r.bandKey ? ' ot-band-' + r.bandKey : '') }),
-			gen: h('span', { class: 'ot-topo-gen' }),
-			meta: h('span', { class: 'ot-topo-sub' }),
-			rate: h('span', { class: 'ot-topo-branch-rate ot-mono' }),
+			badge: h('span', { class: 'nt-band' + (r.bandKey ? ' nt-band-' + r.bandKey : '') }),
+			gen: h('span', { class: 'nt-topo-gen' }),
+			meta: h('span', { class: 'nt-topo-sub' }),
+			rate: h('span', { class: 'nt-topo-branch-rate nt-mono' }),
 			ssids: []
 		};
-		rn.head = h('button', { type: 'button', class: 'ot-topo-branch-head' }, [
-			h('span', { class: 'ot-topo-branch-title' }, [rn.badge, rn.gen]),
+		rn.head = h('button', { type: 'button', class: 'nt-topo-branch-head' }, [
+			h('span', { class: 'nt-topo-branch-title' }, [rn.badge, rn.gen]),
 			rn.rate,
 			rn.meta
 		]);
@@ -1953,17 +1977,17 @@ TopologyPanel.prototype.buildSkeleton = function (m) {
 				this.onNavigate('wireless');
 		});
 
-		const rowsWrap = h('div', { class: 'ot-topo-rows' });
+		const rowsWrap = h('div', { class: 'nt-topo-rows' });
 		r.ssids.forEach((s, si) => {
 			const sn = {
 				key: s.ifname || s.ssid,
 				ifname: s.ifname,
-				name: h('span', { class: 'ot-topo-row-name' }),
-				warn: h('span', { class: 'ot-topo-warn hidden', role: 'img', 'aria-label': t('Open network'), title: t('Open network'), html: icon('lock') }),
-				count: h('span', { class: 'ot-topo-count-btn' })
+				name: h('span', { class: 'nt-topo-row-name' }),
+				warn: h('span', { class: 'nt-topo-warn hidden', role: 'img', 'aria-label': t('Open network'), title: t('Open network'), html: icon('lock') }),
+				count: h('span', { class: 'nt-topo-count-btn' })
 			};
-			sn.el = h('button', { type: 'button', class: 'ot-topo-row' }, [
-				h('span', { class: 'ot-topo-row-main' }, [sn.name, sn.warn]),
+			sn.el = h('button', { type: 'button', class: 'nt-topo-row' }, [
+				h('span', { class: 'nt-topo-row-main' }, [sn.name, sn.warn]),
 				sn.count
 			]);
 			sn.el.addEventListener('click', () => {
@@ -1985,17 +2009,17 @@ TopologyPanel.prototype.buildSkeleton = function (m) {
 			rowsWrap.appendChild(sn.el);
 		});
 
-		rn.el = h('div', { class: 'ot-topo-node ot-topo-branch ot-topo-radio' }, [rn.head, rowsWrap]);
+		rn.el = h('div', { class: 'nt-topo-node nt-topo-branch nt-topo-radio' }, [rn.head, rowsWrap]);
 		n.radios.push(rn);
 		branches.appendChild(rn.el);
 	});
 
 	// Wired branch
-	n.wiredRate = h('span', { class: 'ot-topo-branch-rate ot-mono' });
-	n.wiredCount = h('span', { class: 'ot-topo-count-btn' });
-	n.wiredHead = h('button', { type: 'button', class: 'ot-topo-branch-head ot-topo-wired-head' }, [
-		h('span', { class: 'ot-topo-branch-title' }, [
-			h('span', { class: 'ot-ico ot-topo-ico-sm', style: '--c:' + COLORS.accent, html: icon('ports') }),
+	n.wiredRate = h('span', { class: 'nt-topo-branch-rate nt-mono' });
+	n.wiredCount = h('span', { class: 'nt-topo-count-btn' });
+	n.wiredHead = h('button', { type: 'button', class: 'nt-topo-branch-head nt-topo-wired-head' }, [
+		h('span', { class: 'nt-topo-branch-title' }, [
+			h('span', { class: 'nt-ico nt-topo-ico-sm', style: '--c:' + COLORS.accent, html: icon('ports') }),
 			h('span', { text: t('Wired') })
 		]),
 		n.wiredRate,
@@ -2003,18 +2027,18 @@ TopologyPanel.prototype.buildSkeleton = function (m) {
 	]);
 	n.wiredHead.addEventListener('click', () => this.onFilter({ type: 'wired', label: t('Wired') }));
 
-	const wiredBody = h('div', { class: 'ot-topo-rows' });
+	const wiredBody = h('div', { class: 'nt-topo-rows' });
 	if (m.wired.mode === 'ports') {
 		m.wired.ports.forEach((p) => {
 			const pn = {
 				port: p.port,
-				name: h('span', { class: 'ot-topo-row-name ot-mono' }),
-				speed: h('span', { class: 'ot-topo-speed' }),
-				rate: h('span', { class: 'ot-topo-row-rate ot-mono' }),
-				count: h('span', { class: 'ot-topo-count-btn' })
+				name: h('span', { class: 'nt-topo-row-name nt-mono' }),
+				speed: h('span', { class: 'nt-topo-speed' }),
+				rate: h('span', { class: 'nt-topo-row-rate nt-mono' }),
+				count: h('span', { class: 'nt-topo-count-btn' })
 			};
-			pn.el = h('button', { type: 'button', class: 'ot-topo-row' }, [
-				h('span', { class: 'ot-topo-row-main' }, [pn.name, pn.speed]),
+			pn.el = h('button', { type: 'button', class: 'nt-topo-row' }, [
+				h('span', { class: 'nt-topo-row-main' }, [pn.name, pn.speed]),
 				pn.rate,
 				pn.count
 			]);
@@ -2023,34 +2047,34 @@ TopologyPanel.prototype.buildSkeleton = function (m) {
 			wiredBody.appendChild(pn.el);
 		});
 		if (m.wired.overflowPorts > 0) {
-			const moreBtn = h('button', { type: 'button', class: 'ot-topo-row ot-topo-row-more', text: t('+%d ports', m.wired.overflowPorts) });
+			const moreBtn = h('button', { type: 'button', class: 'nt-topo-row nt-topo-row-more', text: t('+%d ports', m.wired.overflowPorts) });
 			moreBtn.addEventListener('click', () => this.onFilter({ type: 'wired', label: t('Wired') }));
 			wiredBody.appendChild(moreBtn);
 		}
 	}
 	else if (m.wired.activePorts.length) {
-		const pills = h('div', { class: 'ot-topo-port-pills' });
+		const pills = h('div', { class: 'nt-topo-port-pills' });
 		m.wired.activePorts.forEach((p) => {
-			const pill = h('span', { class: 'ot-topo-port-pill ot-mono' });
+			const pill = h('span', { class: 'nt-topo-port-pill nt-mono' });
 			n.activePortPills.push({ port: p.port, el: pill });
 			pills.appendChild(pill);
 		});
 		wiredBody.appendChild(pills);
 	}
-	n.wired = h('div', { class: 'ot-topo-node ot-topo-branch ot-topo-wired' }, [n.wiredHead, wiredBody]);
+	n.wired = h('div', { class: 'nt-topo-node nt-topo-branch nt-topo-wired' }, [n.wiredHead, wiredBody]);
 	branches.appendChild(n.wired);
 
 	// Extra logical networks when no wireless hardware exists
 	m.networks.forEach((net) => {
 		const nn = {
 			name: net.name,
-			title: h('span', { class: 'ot-topo-title' }),
-			sub: h('span', { class: 'ot-topo-sub ot-mono' }),
-			rate: h('span', { class: 'ot-topo-branch-rate ot-mono' })
+			title: h('span', { class: 'nt-topo-title' }),
+			sub: h('span', { class: 'nt-topo-sub nt-mono' }),
+			rate: h('span', { class: 'nt-topo-branch-rate nt-mono' })
 		};
-		nn.el = h('button', { type: 'button', class: 'ot-topo-node ot-topo-net' }, [
-			h('span', { class: 'ot-ico ot-topo-ico-sm', style: '--c:' + COLORS.teal, html: icon('globe') }),
-			h('span', { class: 'ot-topo-body' }, [nn.title, nn.sub]),
+		nn.el = h('button', { type: 'button', class: 'nt-topo-node nt-topo-net' }, [
+			h('span', { class: 'nt-ico nt-topo-ico-sm', style: '--c:' + COLORS.teal, html: icon('globe') }),
+			h('span', { class: 'nt-topo-body' }, [nn.title, nn.sub]),
 			nn.rate
 		]);
 		nn.el.addEventListener('click', () => this.onNavigate('network'));
@@ -2058,7 +2082,7 @@ TopologyPanel.prototype.buildSkeleton = function (m) {
 		branches.appendChild(nn.el);
 	});
 
-	const colDown = h('div', { class: 'ot-topo-col ot-topo-col-down' }, [branches]);
+	const colDown = h('div', { class: 'nt-topo-col nt-topo-col-down' }, [branches]);
 	this.grid.appendChild(colUp);
 	this.grid.appendChild(colLink);
 	this.grid.appendChild(colRouter);
@@ -2071,7 +2095,7 @@ TopologyPanel.prototype.updateContent = function (m) {
 	if (!n || !m) return;
 
 	this.countEl.textContent = m.totalDevices != null ? String(m.totalDevices) : '';
-	this.statusEl.className = 'ot-pill sm ' + (m.router.online ? 'ok' : 'bad');
+	this.statusEl.className = 'nt-pill sm ' + (m.router.online ? 'ok' : 'bad');
 	this.statusEl.textContent = m.router.online ? t('Online') : t('Offline');
 
 	const main = m.uplinks[0] || null;
@@ -2138,7 +2162,7 @@ TopologyPanel.prototype.updateContent = function (m) {
 		const r = m.radios.find((x) => x.id === rn.id);
 		if (!r) return;
 		rn.el.classList.toggle('is-off', !r.up);
-		rn.badge.className = 'ot-band' + (r.bandKey ? ' ot-band-' + r.bandKey : '');
+		rn.badge.className = 'nt-band' + (r.bandKey ? ' nt-band-' + r.bandKey : '');
 		rn.badge.textContent = r.band || r.id;
 		rn.gen.textContent = r.gen || '';
 		rn.gen.classList.toggle('hidden', !r.gen);
@@ -2275,7 +2299,7 @@ TopologyPanel.prototype.drawWires = function () {
 		let g = this.wireMap[w.key];
 		if (!g) {
 			g = this.wireMap[w.key] = {
-				base: svgEl('path', { class: 'ot-topo-wire' }),
+				base: svgEl('path', { class: 'nt-topo-wire' }),
 				dirs: {
 					down: { pos: -1, rate: 0, targetRate: 0, op: 0, targetOp: 0, active: false, phaseFrac: (wIdx * 0.37) % 1 },
 					up: { pos: -1, rate: 0, targetRate: 0, op: 0, targetOp: 0, active: false, phaseFrac: ((wIdx * 0.37) + 0.5) % 1 }
@@ -2316,7 +2340,7 @@ TopologyPanel.prototype.drawWires = function () {
 		while (this.pinLayer.firstChild) this.pinLayer.removeChild(this.pinLayer.firstChild);
 		pins.forEach((p) => {
 			const c = svgEl('circle', {
-				class: 'ot-topo-pin' + (p.active ? ' is-active' : ''),
+				class: 'nt-topo-pin' + (p.active ? ' is-active' : ''),
 				cx: f1(p.x),
 				cy: f1(p.y),
 				r: '2.5'
@@ -2335,11 +2359,19 @@ TopologyPanel.prototype.ensurePalette = function () {
 	const dpr = this._canvasDpr || 1;
 	const root = document.documentElement;
 	let dnStr = '', upStr = '';
-	if (typeof window.getComputedStyle === 'function' && root) {
+	if (typeof window.getComputedStyle === 'function') {
 		try {
-			const cs = window.getComputedStyle(root);
-			dnStr = (cs.getPropertyValue('--chart-blue') || cs.getPropertyValue('--ot-blue') || '').trim();
-			upStr = (cs.getPropertyValue('--chart-green') || cs.getPropertyValue('--ot-green') || '').trim();
+			const stageCs = (this.stage && this.stage.isConnected) ? window.getComputedStyle(this.stage) : null;
+			const rootCs = root ? window.getComputedStyle(root) : null;
+			const pick = (names) => {
+				for (let i = 0; i < names.length; i++) {
+					const v = ((stageCs && stageCs.getPropertyValue(names[i])) || (rootCs && rootCs.getPropertyValue(names[i])) || '').trim();
+					if (v) return v;
+				}
+				return '';
+			};
+			dnStr = pick(['--nt-blue', '--chart-blue', '--primary-color-high', '--cb-blue', '--link']);
+			upStr = pick(['--nt-green', '--chart-green', '--success-color-high', '--cb-green']);
 		}
 		catch (e) { /* fallback */ }
 	}
@@ -2374,7 +2406,7 @@ TopologyPanel.prototype.paintWireState = function (list) {
 		const upRate = flowRate(w.up);
 		const active = dnRate > 0 || upRate > 0;
 		g.active = active;
-		g.base.setAttribute('class', 'ot-topo-wire' + (w.main ? ' is-main' : '') + (active ? ' is-active' : ''));
+		g.base.setAttribute('class', 'nt-topo-wire' + (w.main ? ' is-main' : '') + (active ? ' is-active' : ''));
 		g.base.style.setProperty('--c', w.color);
 		const updateDir = (ds, rate, bps) => {
 			if (rate > 0 && !still && g.arc && g.len >= 12 && g.spec) {

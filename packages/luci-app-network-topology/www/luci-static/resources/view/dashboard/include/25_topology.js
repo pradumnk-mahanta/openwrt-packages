@@ -7,8 +7,8 @@
 'use strict';
 'require baseclass';
 'require fs';
-'require outline-topology.topology as topo';
-'require outline-topology.dashboard as dash';
+'require network-topology.topology as topo';
+'require network-topology.dashboard as dash';
 
 return baseclass.extend({
 	title: topo.t('Network Topology'),

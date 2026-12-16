@@ -7,7 +7,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const ROOT = path.resolve(__dirname, '..');
-const PKG = path.join(ROOT, 'packages', 'luci-app-outline-topology');
+const PKG = path.join(ROOT, 'packages', 'luci-app-network-topology');
 const RES = path.join(PKG, 'www', 'luci-static', 'resources');
 
 function createMockDom() {
@@ -150,6 +150,7 @@ function createMockDom() {
 			if (kind !== '2d') return null;
 			return {
 				setTransform() {},
+				scale() {},
 				clearRect() {},
 				fillRect() {},
 				beginPath() {},
@@ -358,12 +359,12 @@ function loadLuciModule(filePath, env, extra = {}) {
 }
 
 test('package layout, line endings, metadata, and security contracts', () => {
-	const menuPath = path.join(PKG, 'usr', 'share', 'luci', 'menu.d', 'luci-app-outline-topology.json');
-	const aclPath = path.join(PKG, 'usr', 'share', 'rpcd', 'acl.d', 'luci-app-outline-topology.json');
-	const ucodePath = path.join(PKG, 'usr', 'share', 'rpcd', 'ucode', 'luci.outline_topology');
-	const postInstallPath = path.join(ROOT, 'packages', 'luci-app-outline-topology.post-install');
-	const cssPath = path.join(RES, 'outline-topology', 'topology.css');
-	const dashCtrlPath = path.join(RES, 'outline-topology', 'dashboard.js');
+	const menuPath = path.join(PKG, 'usr', 'share', 'luci', 'menu.d', 'luci-app-network-topology.json');
+	const aclPath = path.join(PKG, 'usr', 'share', 'rpcd', 'acl.d', 'luci-app-network-topology.json');
+	const ucodePath = path.join(PKG, 'usr', 'share', 'rpcd', 'ucode', 'luci.network_topology');
+	const postInstallPath = path.join(ROOT, 'packages', 'luci-app-network-topology.post-install');
+	const cssPath = path.join(RES, 'network-topology', 'topology.css');
+	const dashCtrlPath = path.join(RES, 'network-topology', 'dashboard.js');
 	const widgetPath = path.join(RES, 'view', 'dashboard', 'include', '25_topology.js');
 
 	for (const f of [menuPath, aclPath, ucodePath, postInstallPath, cssPath, dashCtrlPath, widgetPath]) {
@@ -375,14 +376,14 @@ test('package layout, line endings, metadata, and security contracts', () => {
 	assert.ok(menu['admin/status/network-topology'], 'registers admin/status/network-topology under Status');
 	assert.equal(menu['admin/status/network-topology'].order, 2);
 	assert.deepEqual(menu['admin/status/network-topology'].action, { type: 'view', path: 'status/network-topology' });
-	assert.deepEqual(menu['admin/status/network-topology'].depends, { acl: ['luci-app-outline-topology'] });
+	assert.deepEqual(menu['admin/status/network-topology'].depends, { acl: ['luci-app-network-topology'] });
 	assert.equal(menu['admin/status/overview'], undefined, 'does not overwrite Status -> Overview');
 
 	const acl = JSON.parse(fs.readFileSync(aclPath, 'utf8'));
-	const entry = acl['luci-app-outline-topology'];
+	const entry = acl['luci-app-network-topology'];
 	assert.ok(entry && entry.read, 'defines read ACL');
 	assert.equal(entry.write, undefined, 'strictly read-only ACL (no write block)');
-	assert.deepEqual(entry.read.ubus['luci.outline_topology'], ['wired', 'routes']);
+	assert.deepEqual(entry.read.ubus['luci.network_topology'], ['wired', 'routes']);
 	assert.deepEqual(entry.read.ubus.file, ['list']);
 	assert.deepEqual(entry.read.uci, ['nlbwmon']);
 	assert.deepEqual(entry.read.file['/www/luci-static/resources/view/dashboard/lib'], ['list']);
@@ -399,7 +400,7 @@ test('package layout, line endings, metadata, and security contracts', () => {
 	assert.match(ucode, /MAX_PER_PORT\s*=\s*128/);
 	assert.match(ucode, /PROBE4\s*=\s*'198\.51\.100\.1'/);
 	assert.match(ucode, /PROBE6\s*=\s*'2001:db8::1'/);
-	assert.match(ucode, /return\s*\{\s*'luci\.outline_topology'\s*:\s*methods\s*\}/);
+	assert.match(ucode, /return\s*\{\s*'luci\.network_topology'\s*:\s*methods\s*\}/);
 	assert.equal(/writefile|system\s*\(|popen|commit\s*\(/.test(ucode), false, 'backend must remain strictly read-only');
 
 	const postInstall = fs.readFileSync(postInstallPath, 'utf8');
@@ -408,17 +409,18 @@ test('package layout, line endings, metadata, and security contracts', () => {
 	assert.match(postInstall, /\/etc\/init\.d\/rpcd reload/);
 
 	const css = fs.readFileSync(cssPath, 'utf8');
-	assert.match(css, /\.ot-topo-root\s*\{[\s\S]*--panel-bg[\s\S]*--chart-blue[\s\S]*--chart-green/);
+	assert.match(css, /\.nt-topo-root\s*\{[\s\S]*--background-color-high[\s\S]*--text-color-high[\s\S]*--primary-color-high[\s\S]*--success-color-high/);
+	assert.match(css, /--nt-font:\s*inherit/);
 	assert.match(css, /@container\s*\(max-width:/);
-	assert.match(css, /\.ot-topo-root\s+button\.ot-link-btn/);
-	assert.match(css, /\.ot-topo-root\s+\.ot-topo-node/);
-	assert.match(css, /\.ot-topo-root\.ot-topo-embedded/);
+	assert.match(css, /\.nt-topo-root\s+button\.nt-link-btn/);
+	assert.match(css, /\.nt-topo-root\s+\.nt-topo-node/);
+	assert.match(css, /\.nt-topo-root\.nt-topo-embedded/);
 });
 
 test('feed metadata and build script support for local packages', () => {
 	const feed = JSON.parse(fs.readFileSync(path.join(ROOT, 'feed.json'), 'utf8'));
-	const pkg = feed.packages.find((p) => p.name === 'luci-app-outline-topology');
-	assert.ok(pkg, 'feed.json contains luci-app-outline-topology');
+	const pkg = feed.packages.find((p) => p.name === 'luci-app-network-topology');
+	assert.ok(pkg, 'feed.json contains luci-app-network-topology');
 	assert.equal(pkg.version, '1.0.0');
 	assert.equal(pkg.local.arch, 'noarch');
 	assert.equal(pkg.local.revision, 1);
@@ -439,12 +441,14 @@ test('feed metadata and build script support for local packages', () => {
 	assert.match(checkPy, /if "binary" in package or "local" in package:/);
 
 	const readme = fs.readFileSync(path.join(ROOT, 'README.md'), 'utf8');
-	assert.match(readme, /`luci-app-outline-topology`/);
+	assert.match(readme, /`luci-app-network-topology`/);
+	assert.match(readme, /## Upstream projects[\s\S]*\| Package\(s\) \| Author \| Description \| Upstream \|/);
+	assert.match(readme, /\|\s*`pangolin-cli`\s*\|/);
 });
 
 test('brands.identify recognizes OUIs, random MACs, and hostname hints', () => {
 	const env = createMockDom();
-	const brands = loadLuciModule(path.join(RES, 'outline-topology', 'brands.js'), env);
+	const brands = loadLuciModule(path.join(RES, 'network-topology', 'brands.js'), env);
 
 	const apple = brands.identify('workstation', '00:17:f2:11:22:33');
 	assert.equal(apple.priv, false);
@@ -462,7 +466,7 @@ test('brands.identify recognizes OUIs, random MACs, and hostname hints', () => {
 
 test('topology model, mergeDevices, DeviceRates, and wires calculation', () => {
 	const env = createMockDom();
-	const topo = loadLuciModule(path.join(RES, 'outline-topology', 'topology.js'), env);
+	const topo = loadLuciModule(path.join(RES, 'network-topology', 'topology.js'), env);
 
 	assert.equal(topo.cleanHostname('---'), '');
 	assert.equal(topo.cleanHostname('?'), '');
@@ -625,7 +629,7 @@ test('topology model, mergeDevices, DeviceRates, and wires calculation', () => {
 
 test('TopologyPanel renders interactive filter buttons and tears down observers safely', () => {
 	const env = createMockDom();
-	const topo = loadLuciModule(path.join(RES, 'outline-topology', 'topology.js'), env);
+	const topo = loadLuciModule(path.join(RES, 'network-topology', 'topology.js'), env);
 
 	const filters = [];
 	const navs = [];
@@ -687,8 +691,8 @@ test('TopologyPanel renders interactive filter buttons and tears down observers 
 
 function createMockEnvAndDash(opts = {}) {
 	const env = createMockDom();
-	const brands = loadLuciModule(path.join(RES, 'outline-topology', 'brands.js'), env);
-	const topo = loadLuciModule(path.join(RES, 'outline-topology', 'topology.js'), env);
+	const brands = loadLuciModule(path.join(RES, 'network-topology', 'brands.js'), env);
+	const topo = loadLuciModule(path.join(RES, 'network-topology', 'topology.js'), env);
 
 	const polls = [];
 	const rpcCalls = [];
@@ -724,11 +728,11 @@ function createMockEnvAndDash(opts = {}) {
 			]
 		},
 		'luci-rpc.getHostHints': {},
-		'luci.outline_topology.wired': {
+		'luci.network_topology.wired': {
 			hosts: [{ mac: 'aa:bb:cc:11:22:33', port: 'lan1', bridge: 'br-lan', seen: 1 }],
 			crowded: false
 		},
-		'luci.outline_topology.routes': { routes: [{ family: 4, dev: 'eth0', metric: 0 }] }
+		'luci.network_topology.routes': { routes: [{ family: 4, dev: 'eth0', metric: 0 }] }
 	};
 
 	const requires = {
@@ -755,12 +759,12 @@ function createMockEnvAndDash(opts = {}) {
 			add: (fn, interval) => polls.push({ fn, interval, active: true }),
 			remove: (fn) => polls.forEach((p) => { if (p.fn === fn) p.active = false; })
 		},
-		'outline-topology.topology': topo,
-		'outline-topology.brands': brands
+		'network-topology.topology': topo,
+		'network-topology.brands': brands
 	};
 
-	const dash = loadLuciModule(path.join(RES, 'outline-topology', 'dashboard.js'), env, { requires });
-	return { env, topo, brands, polls, rpcCalls, rpcResponses, requires: Object.assign({ 'outline-topology.dashboard': dash, view: { extend: (o) => o } }, requires) };
+	const dash = loadLuciModule(path.join(RES, 'network-topology', 'dashboard.js'), env, { requires });
+	return { env, topo, brands, polls, rpcCalls, rpcResponses, requires: Object.assign({ 'network-topology.dashboard': dash, view: { extend: (o) => o } }, requires) };
 }
 
 test('network-topology view keeps stylesheet scoped inside #view, filters clients, and enforces wasConnected lifecycle', async () => {
@@ -769,11 +773,15 @@ test('network-topology view keeps stylesheet scoped inside #view, filters client
 
 	const loaded = await viewSpec.load();
 	assert.equal(env.window.fetchCalls.length, 1, 'pre-warms topology.css via fetch in load()');
-	assert.match(env.window.fetchCalls[0], /outline-topology\/topology\.css/);
+	assert.match(env.window.fetchCalls[0], /network-topology\/topology\.css/);
 
 	const root = viewSpec.render(loaded);
-	assert.ok(root.classList.contains('ot-topo-root'));
-	assert.equal(env.head.querySelectorAll('link').length, 0, 'never injects stylesheet into <head> (Outline router poison gate)');
+	assert.ok(root.classList.contains('nt-topo-root'));
+	assert.ok(root.querySelector('.cbi-section'), 'uses standard LuCI .cbi-section container');
+	assert.ok(root.querySelector('.cbi-section-node'), 'uses standard LuCI .cbi-section-node card container');
+	assert.ok(root.querySelector('.cbi-input-text'), 'uses standard LuCI .cbi-input-text on search input');
+	assert.ok(root.querySelector('.cbi-button'), 'uses standard LuCI .cbi-button on show-more toggle');
+	assert.equal(env.head.querySelectorAll('link').length, 0, 'never injects stylesheet into <head>');
 	const scopedCss = root.querySelector('link');
 	assert.ok(scopedCss && scopedCss.getAttribute('rel') === 'stylesheet', 'embeds stylesheet inside #view root');
 
@@ -787,40 +795,40 @@ test('network-topology view keeps stylesheet scoped inside #view, filters client
 	assert.equal(root.isConnected, true);
 
 	// Test client filtering by tab and search
-	const rowsInitial = root.querySelectorAll('.ot-list-item');
+	const rowsInitial = root.querySelectorAll('.nt-list-item');
 	assert.equal(rowsInitial.length, 2);
 
-	const segBtns = root.querySelectorAll('.ot-seg-btn');
+	const segBtns = root.querySelectorAll('.nt-seg-btn');
 	const wifiBtn = segBtns.find((b) => b.textContent.includes('Wi-Fi'));
 	const wiredBtn = segBtns.find((b) => b.textContent.includes('Wired'));
 	const allBtn = segBtns.find((b) => b.textContent.includes('All'));
 	assert.ok(wifiBtn && wiredBtn && allBtn);
 
 	wifiBtn.click();
-	assert.equal(root.querySelectorAll('.ot-list-item').length, 1);
-	assert.match(root.querySelector('.ot-list-title').textContent, /MacBook-Pro/);
+	assert.equal(root.querySelectorAll('.nt-list-item').length, 1);
+	assert.match(root.querySelector('.nt-list-title').textContent, /MacBook-Pro/);
 
 	wiredBtn.click();
-	assert.equal(root.querySelectorAll('.ot-list-item').length, 1);
-	assert.match(root.querySelector('.ot-list-title').textContent, /Workstation/);
+	assert.equal(root.querySelectorAll('.nt-list-item').length, 1);
+	assert.match(root.querySelector('.nt-list-title').textContent, /Workstation/);
 
 	allBtn.click();
-	const search = root.querySelector('.ot-search-input');
+	const search = root.querySelector('.nt-search-input');
 	search.value = 'macbook';
 	search.dispatchEvent({ type: 'input', target: search });
-	assert.equal(root.querySelectorAll('.ot-list-item').length, 1);
+	assert.equal(root.querySelectorAll('.nt-list-item').length, 1);
 
 	// Reset search and verify topology SSID click filters client list with chip
 	search.value = '';
 	search.dispatchEvent({ type: 'input', target: search });
-	const ssidBtn = root.querySelector('.ot-topo-row');
+	const ssidBtn = root.querySelector('.nt-topo-row');
 	assert.ok(ssidBtn);
 	ssidBtn.click();
-	const chip = root.querySelector('.ot-filter-chip');
+	const chip = root.querySelector('.nt-filter-chip');
 	assert.ok(chip, 'clicking SSID node displays active filter chip');
-	assert.equal(root.querySelectorAll('.ot-list-item').length, 1);
+	assert.equal(root.querySelectorAll('.nt-list-item').length, 1);
 	chip.click();
-	assert.equal(root.querySelectorAll('.ot-list-item').length, 2, 'clicking filter chip clears filter');
+	assert.equal(root.querySelectorAll('.nt-list-item').length, 2, 'clicking filter chip clears filter');
 
 	// Tick once while connected so wasConnected latches, then detach & verify teardown
 	await polls[0].fn();
@@ -853,13 +861,13 @@ test('25_topology luci-mod-dashboard include renders tabs slot on 25.12+, reuses
 	assert.equal(tab0.count, 2);
 
 	const rootEl = tab0.content();
-	assert.ok(rootEl.classList.contains('ot-topo-root'));
-	assert.ok(rootEl.classList.contains('ot-topo-embedded'));
+	assert.ok(rootEl.classList.contains('nt-topo-root'));
+	assert.ok(rootEl.classList.contains('nt-topo-embedded'));
 	assert.equal(rootEl.querySelectorAll('h2').length, 0, 'embedded tab suppresses duplicate standalone h2 heading');
 	const h3Texts = rootEl.querySelectorAll('h3').map((h) => h.textContent);
 	assert.ok(h3Texts.some((s) => s.startsWith('Network Topology')));
 	assert.ok(h3Texts.some((s) => s.startsWith('Discovered Devices')));
-	assert.equal(rootEl.querySelectorAll('.ot-list-item').length, 2);
+	assert.equal(rootEl.querySelectorAll('.nt-list-item').length, 2);
 
 	// Mount inside simulated luci-mod-dashboard tab pane
 	const tabPane = env.document.createElement('div');
@@ -879,14 +887,14 @@ test('25_topology luci-mod-dashboard include renders tabs slot on 25.12+, reuses
 	// Odd poll tick: throttles slow RPCs (wired/routes) while refreshing fast devs
 	rpcCalls.length = 0;
 	const data1 = await include2512.load();
-	assert.equal(rpcCalls.includes('luci.outline_topology.wired'), false, 'odd dashboard poll tick throttles slow wired RPCD call');
+	assert.equal(rpcCalls.includes('luci.network_topology.wired'), false, 'odd dashboard poll tick throttles slow wired RPCD call');
 	const out1 = include2512.render(data1);
 	assert.equal(out1.tabs[0].content(), rootEl, 'retains exact root element across poll ticks so updateTabs preserves focus/canvas');
 
 	// Even poll tick: runs slow refresh again
 	rpcCalls.length = 0;
 	const data2 = await include2512.load();
-	assert.equal(rpcCalls.includes('luci.outline_topology.wired'), true, 'even dashboard poll tick runs slow RPCD refresh');
+	assert.equal(rpcCalls.includes('luci.network_topology.wired'), true, 'even dashboard poll tick runs slow RPCD refresh');
 	include2512.render(data2);
 
 	// Removing dashboard view tears down controller cleanly
@@ -899,8 +907,24 @@ test('25_topology luci-mod-dashboard include renders tabs slot on 25.12+, reuses
 	const includeLegacy = loadLuciModule(path.join(RES, 'view', 'dashboard', 'include', '25_topology.js'), legacy.env, { requires: legacy.requires });
 	const legacyData0 = await includeLegacy.load();
 	const legacyEl0 = includeLegacy.render(legacyData0);
-	assert.ok(legacyEl0.classList && legacyEl0.classList.contains('ot-topo-embedded'));
+	assert.ok(legacyEl0.classList && legacyEl0.classList.contains('nt-topo-embedded'));
 	const legacyData1 = await includeLegacy.load();
 	const legacyEl1 = includeLegacy.render(legacyData1);
 	assert.equal(legacyEl1, legacyEl0, 'legacy dashboard include retains one DOM element across poll ticks');
+});
+
+test('TopologyPanel inherits theme palette variables and background luminance across LuCI themes', () => {
+	const bootstrapVars = { '--primary-color-high': '#1976d2', '--success-color-high': '#00ac59' };
+	const env = createMockDom();
+	env.window.getComputedStyle = (el) => ({
+		backgroundColor: el === env.body ? 'rgb(18, 20, 28)' : 'rgba(0, 0, 0, 0)',
+		getPropertyValue: (name) => bootstrapVars[name] || ''
+	});
+	const topo = loadLuciModule(path.join(RES, 'network-topology', 'topology.js'), env);
+	const panel = new topo.TopologyPanel();
+	const pal = panel.ensurePalette();
+	assert.equal(pal.dark, true, 'detects dark theme from opaque dark body background color');
+	assert.deepEqual([...pal.downRgb], [25, 118, 210]);
+	assert.deepEqual([...pal.upRgb], [0, 172, 89]);
+	panel.destroy();
 });

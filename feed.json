@@ -205,13 +205,13 @@
       }
     },
     {
-      "name": "luci-app-outline-topology",
+      "name": "luci-app-network-topology",
       "version": "1.0.0",
       "local": {
         "arch": "noarch",
         "revision": 1,
         "url": "https://github.com/pradumnk-mahanta/openwrt-packages",
-        "description": "Outline-styled interactive network topology and discovered devices dashboard",
+        "description": "Interactive network topology and discovered devices dashboard for LuCI",
         "depends": "luci-base rpcd-mod-ucode ucode-mod-fs ucode-mod-uci ucode-mod-rtnl"
       }
     }
