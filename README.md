@@ -47,6 +47,7 @@ Install the packages you want individually. For example,
 
 - `mwan3` — MWAN3 multi-WAN service
 - `luci-app-mwan3` — LuCI interface for MWAN3
+- `luci-app-topologifi` — Live network topology map for LuCI
 - `luci-theme-fluent` — Fluent theme
 - `luci-theme-uniwrt` — UniWRT Portal theme (Standard edition)
 - `luci-theme-uniwrt-full` — UniWRT Portal Full edition Traffic Map add-on (depends on `luci-theme-uniwrt`)
@@ -104,6 +105,8 @@ backup contains the site secret.
   OpenWrt's MultiWAN manager. [Upstream repository](https://github.com/dl12345/mwan3)
 - **luci-app-mwan3** is the LuCI frontend for the nftables port.
   [Upstream repository](https://github.com/dl12345/luci-app-mwan3)
+- **luci-app-topologifi** is a live network topology map for LuCI by d1-m4ss.
+  [Upstream repository](https://github.com/d1-m4ss/topologifi)
 - **luci-theme-fluent** is the Fluent 2-inspired LuCI theme by LazuliKao.
   [Upstream repository](https://github.com/LazuliKao/luci-theme-fluent)
 - **luci-theme-uniwrt** / **luci-theme-uniwrt-full** provide the UniFi-inspired
