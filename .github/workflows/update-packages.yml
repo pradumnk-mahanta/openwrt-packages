@@ -21,6 +21,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           ref: main
+          fetch-depth: 0
       - name: Check upstream releases
         id: releases
         env:
@@ -30,6 +31,14 @@ jobs:
           if ! git diff --quiet -- feed.json; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
           fi
+      - name: Check feed sync
+        id: sync
+        if: steps.releases.outputs.changed != 'true'
+        run: |
+          python3 scripts/check-feed-sync.py feed.json feed \
+            --before "${{ github.event.before }}" \
+            --sha "${{ github.sha }}" \
+            --github-output "$GITHUB_OUTPUT"
       - name: Verify updated feed pins
         if: steps.releases.outputs.changed == 'true'
         run: |
@@ -46,7 +55,7 @@ jobs:
           git commit -m 'Update OpenWrt package release pins'
           git push origin HEAD:main
       - name: Run Publish OpenWrt APK Feed
-        if: steps.releases.outputs.changed == 'true'
+        if: steps.releases.outputs.changed == 'true' || steps.sync.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh workflow run feed.yml --ref main
+        run: gh workflow run update-feed.yml --ref main
