@@ -13,11 +13,15 @@ The initial feed targets OpenWrt **25.12.6**.
 
 ## Update package versions
 
-In GitHub Actions, run **Check for OpenWrt Package Updates** on `main`. It
-checks each upstream project's latest stable release. A newer release needs
-one matching asset with a SHA-256 digest for each architecture listed for the
-package. The workflow verifies the updated feed, commits `feed.json`, and
-starts **Publish OpenWrt APK Feed**. If no pins change, the run ends after the check.
+**Check for OpenWrt Package Updates** runs on pushes to `main` (including
+merges) and can also be started manually in GitHub Actions. It checks each
+upstream project's latest stable release. A newer release needs one matching
+asset with a SHA-256 digest for each architecture listed for the package. When
+pins update, the workflow verifies the updated feed, commits `feed.json`, and
+starts **Publish OpenWrt APK Feed**. If no pins change upstream, it still
+starts **Publish OpenWrt APK Feed** whenever packages are missing from `feed/`
+or feed inputs changed without a publish; otherwise the run ends after the
+check.
 
 ## Install on a router
 
@@ -53,6 +57,11 @@ Install the packages you want individually. For example,
 - `luci-theme-uniwrt-full` — UniWRT Portal Full edition Traffic Map add-on (depends on `luci-theme-uniwrt`)
 - `luci-theme-carbon` — Carbon glass-style theme
 - `luci-theme-outline` — Outline ChatGPT-style theme
+- `luci-theme-vantage` — Vantage console-style theme
+- `luci-app-vantage` — Vantage live dashboard and firewall overview
+- `luci-app-vantage-aps` — Vantage paired access point monitoring add-on (depends on `luci-app-vantage`)
+- `luci-app-vantage-traffic` — Vantage experimental per-device traffic add-on (depends on `luci-app-vantage`)
+- `luci-app-vantage-tailscale` — Vantage read-only Tailscale status tile add-on (depends on `luci-app-vantage`)
 - `pangolin-cli` — Pangolin CLI and site connector
 
 ## Start Pangolin CLI
@@ -116,6 +125,9 @@ backup contains the site secret.
   [Upstream repository](https://github.com/mrjoechen/luci-theme-carbon)
 - **luci-theme-outline** is the ChatGPT-style LuCI theme by tickcount.
   [Upstream repository](https://github.com/tickcount/luci-theme-outline)
+- **luci-theme-vantage** / **luci-app-vantage** (and its `-aps`, `-traffic`, and
+  `-tailscale` add-ons) provide the Vantage LuCI theme and live dashboard by
+  anothaDev. [Upstream repository](https://github.com/anothaDev/luci-theme-vantage)
 - **pangolin-cli** repackages the upstream Linux binaries.
   [Release and source](https://github.com/fosrl/cli/releases/tag/0.23.0)
 
