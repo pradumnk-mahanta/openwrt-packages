@@ -65,6 +65,9 @@ Install the packages you want individually. For example,
 - `luci-app-vantage-tailscale` — Vantage read-only Tailscale status tile add-on (depends on `luci-app-vantage`)
 - `luci-theme-consola` — Consola UniFi-inspired theme and live dashboard
 - `pangolin-cli` — Pangolin CLI and site connector
+- `darkmoon` — Adaptive CAKE bandwidth controller in C with integrated LuCI UI
+- `cake-autorate` — Adaptive CAKE bandwidth controller (`lynxthecat/cake-autorate` bash daemon + UCI/procd)
+- `luci-app-cake-autorate` — LuCI interface and statistics graphs for `cake-autorate` (depends on `cake-autorate`)
 
 ## Start Pangolin CLI
 
@@ -124,3 +127,5 @@ backup contains the site secret.
 | `luci-theme-vantage` / `luci-app-vantage` (`-aps`, `-traffic`, `-tailscale`) | `anothaDev` | Vantage LuCI theme, live dashboard, and add-on tiles | [anothaDev/luci-theme-vantage](https://github.com/anothaDev/luci-theme-vantage) |
 | `luci-theme-consola` | `Alexeiare21` | UniFi-inspired LuCI theme and live dashboard | [Alexeiare21/luci-theme-consola](https://github.com/Alexeiare21/luci-theme-consola) |
 | `pangolin-cli` | `fosrl` | Repackaged upstream Pangolin Linux binaries (`v0.23.0`) | [fosrl/cli](https://github.com/fosrl/cli/releases/tag/0.23.0) |
+| `darkmoon` | `kamikaonashi` | Native C `cake-autorate` implementation with integrated LuCI UI | [kamikaonashi/openwrt-package-darkmoon](https://github.com/kamikaonashi/openwrt-package-darkmoon) |
+| `cake-autorate` / `luci-app-cake-autorate` | `deviantintegral` (`lynxthecat` upstream) | OpenWrt UCI/procd/LuCI packaging for `lynxthecat/cake-autorate` (`v3.2.2`) | [deviantintegral/cake-autorate-openwrt](https://github.com/deviantintegral/cake-autorate-openwrt) |
