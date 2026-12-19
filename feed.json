@@ -66,24 +66,24 @@
     {
       "name": "luci-theme-uniwrt",
       "repo": "https://github.com/ox1d3x3/uniwrt-luci",
-      "version": "v2.0.61",
+      "version": "v2.0.63",
       "assets": {
         "noarch": {
-          "file": "luci-theme-uniwrt-2.0.61-r114.apk",
+          "file": "luci-theme-uniwrt-2.0.63-r119.apk",
           "match": "luci-theme-uniwrt-[0-9.]+(?:-r[0-9]+)?[.]apk",
-          "sha256": "f889110332503697296b0c30eb61ec6aeb2ed89a05239d1c1a1653f356adf6a3"
+          "sha256": "5fe16d4c2dc950b0eb83fc2a2df9659cc91614c7a7aa3a752923561981947707"
         }
       }
     },
     {
       "name": "luci-theme-uniwrt-full",
       "repo": "https://github.com/ox1d3x3/uniwrt-luci",
-      "version": "v2.0.61",
+      "version": "v2.0.63",
       "assets": {
         "noarch": {
-          "file": "luci-theme-uniwrt-full-2.0.61-r114.apk",
+          "file": "luci-theme-uniwrt-full-2.0.63-r119.apk",
           "match": "luci-theme-uniwrt-full-[0-9.]+(?:-r[0-9]+)?[.]apk",
-          "sha256": "7401bdd224d7803b3678050c0dee8f12cb48f2554bd5fe210bfd916f9785e85c"
+          "sha256": "96fb2e75870f9a0bf8465ba9fd51914051ea359757e39d2a40f82c36f6359557"
         }
       }
     },
@@ -114,60 +114,60 @@
     {
       "name": "luci-theme-vantage",
       "repo": "https://github.com/anothaDev/luci-theme-vantage",
-      "version": "v1.3.8",
+      "version": "v1.4.0",
       "assets": {
         "noarch": {
-          "file": "luci-theme-vantage-1.3.8-r1.apk",
+          "file": "luci-theme-vantage-1.4.0-r1.apk",
           "match": "luci-theme-vantage-[0-9.]+(?:-r[0-9]+)?[.]apk",
-          "sha256": "78218f6ec7c38059e57038bdc8f60ce2e2cf9e176a85b63b7bd04ded7a1e2e9d"
+          "sha256": "b7279fe6ec8dc54efbcccb9ceb6551c50b57dd2092a3151f1869a592555b8620"
         }
       }
     },
     {
       "name": "luci-app-vantage",
       "repo": "https://github.com/anothaDev/luci-theme-vantage",
-      "version": "v1.3.8",
+      "version": "v1.4.0",
       "assets": {
         "noarch": {
-          "file": "luci-app-vantage-1.3.8-r1.apk",
+          "file": "luci-app-vantage-1.4.0-r1.apk",
           "match": "luci-app-vantage-[0-9.]+(?:-r[0-9]+)?[.]apk",
-          "sha256": "f75c78b5470b1565c256f6d1268b203730fec029ee88c2168b31a100f5478c8d"
+          "sha256": "c4c275da8437a2b2f5deb07ee01358496ade0b40308c7c01a67d2f39eec95e03"
         }
       }
     },
     {
       "name": "luci-app-vantage-aps",
       "repo": "https://github.com/anothaDev/luci-theme-vantage",
-      "version": "v1.3.8",
+      "version": "v1.4.0",
       "assets": {
         "noarch": {
-          "file": "luci-app-vantage-aps-1.3.8-r1.apk",
+          "file": "luci-app-vantage-aps-1.4.0-r1.apk",
           "match": "luci-app-vantage-aps-[0-9.]+(?:-r[0-9]+)?[.]apk",
-          "sha256": "b2c94810949176e21fdbbec3b148366cd7d6b1981a362e30dd5a82e6abf92d38"
+          "sha256": "a34b7852de570caf0ac8598cf2988822ee1d36396e8e46fe0f41e21e0cd76006"
         }
       }
     },
     {
       "name": "luci-app-vantage-traffic",
       "repo": "https://github.com/anothaDev/luci-theme-vantage",
-      "version": "v1.3.8",
+      "version": "v1.4.0",
       "assets": {
         "noarch": {
-          "file": "luci-app-vantage-traffic-1.3.8-r1.apk",
+          "file": "luci-app-vantage-traffic-1.4.0-r1.apk",
           "match": "luci-app-vantage-traffic-[0-9.]+(?:-r[0-9]+)?[.]apk",
-          "sha256": "3cdad28a45c32ce3870d8c637f25aee51919b4cfe8264682eb36d9c637f43d97"
+          "sha256": "8c3e58ffb2aebf24d1373e4166cbcc2f7d147ed03c739dd0d5095613d1418e74"
         }
       }
     },
     {
       "name": "luci-app-vantage-tailscale",
       "repo": "https://github.com/anothaDev/luci-theme-vantage",
-      "version": "v1.3.8",
+      "version": "v1.4.0",
       "assets": {
         "noarch": {
-          "file": "luci-app-vantage-tailscale-1.3.8-r1.apk",
+          "file": "luci-app-vantage-tailscale-1.4.0-r1.apk",
           "match": "luci-app-vantage-tailscale-[0-9.]+(?:-r[0-9]+)?[.]apk",
-          "sha256": "f66062bf077f0b0feaa36a99bb4e56e6cf8b852b05ffb2b300f6f33177bd677d"
+          "sha256": "bc2c906f344d15cb4a17555f483eeacfb7ed2e060f8aa5149c30e439d5c68572"
         }
       }
     },
