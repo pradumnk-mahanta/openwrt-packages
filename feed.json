@@ -211,6 +211,47 @@
         "description": "Interactive network topology and discovered devices dashboard for LuCI",
         "depends": "luci-base rpcd-mod-ucode ucode-mod-fs ucode-mod-uci ucode-mod-rtnl"
       }
+    },
+    {
+      "name": "darkmoon",
+      "repo": "https://github.com/kamikaonashi/openwrt-package-darkmoon",
+      "version": "v1.0.0-Darkmoon",
+      "assets": {
+        "x86_64": {
+          "file": "x86_64_darkmoon-1.0.0-r1.apk",
+          "match": "x86_64_darkmoon-[0-9.]+(?:-r[0-9]+)?[.]apk",
+          "sha256": "18507d83b400afc31d319b05e87d48ddaadc2f5d623404c5f9c86d4da1c65ea9"
+        },
+        "aarch64_cortex-a53": {
+          "file": "aarch64_cortex-a53_darkmoon-1.0.0-r1.apk",
+          "match": "aarch64_cortex-a53_darkmoon-[0-9.]+(?:-r[0-9]+)?[.]apk",
+          "sha256": "4db45fe8da4f2ecb17258e7d34b0d63ed7b4953754067178b9a7754c87671fde"
+        }
+      }
+    },
+    {
+      "name": "cake-autorate",
+      "repo": "https://github.com/deviantintegral/cake-autorate-openwrt",
+      "version": "v0.2.6",
+      "assets": {
+        "noarch": {
+          "file": "cake-autorate-3.2.2-r6.apk",
+          "match": "cake-autorate-[0-9.]+(?:-r[0-9]+)?[.]apk",
+          "sha256": "738cb872f48d0cda4c8d7f55bbf179c5fa7c104c691a677544f2849bb11888ed"
+        }
+      }
+    },
+    {
+      "name": "luci-app-cake-autorate",
+      "repo": "https://github.com/deviantintegral/cake-autorate-openwrt",
+      "version": "v0.2.6",
+      "assets": {
+        "noarch": {
+          "file": "luci-app-cake-autorate-0.2.6-r1.apk",
+          "match": "luci-app-cake-autorate-[0-9.]+(?:-r[0-9]+)?[.]apk",
+          "sha256": "7e802c980fa8bd4a42564a50044dbe4af68cb0b05637ef3eb76849bd0a235544"
+        }
+      }
     }
   ]
 }
