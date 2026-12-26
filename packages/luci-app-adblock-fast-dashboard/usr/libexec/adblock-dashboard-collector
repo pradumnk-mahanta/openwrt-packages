@@ -149,11 +149,20 @@ function load_local_cfg() {
 
 	if (c.load('adblock-fast')) {
 		let all = c.get_all('adblock-fast') ?? {};
-		for (let _, s in all) {
-			if (type(s) != 'object' || (s['.type'] != 'adblock-fast' && s['.type'] != 'adblock'))
-				continue;
+		let main = (type(all.config) == 'object' && all.config['.type'] != 'file_url') ? all.config : null;
+		if (!main) {
+			for (let _, s in all) {
+				if (type(s) != 'object' || s['.type'] == 'file_url')
+					continue;
+				if (s['.type'] == 'adblock-fast' || s['.type'] == 'adblock' || s['.type'] == 'adblock_fast' || s['.type'] == 'config') {
+					main = s;
+					break;
+				}
+			}
+		}
+		if (main) {
 			let seen = {};
-			for (let raw in to_list(s.allowed_domain)) {
+			for (let raw in to_list(main.allowed_domain)) {
 				let d = norm_domain(raw);
 				if (length(d) && match(d, RE_DOMAIN) && !seen[d]) {
 					seen[d] = true;
@@ -161,7 +170,6 @@ function load_local_cfg() {
 				}
 			}
 			sort(allowlist);
-			break;
 		}
 	}
 
