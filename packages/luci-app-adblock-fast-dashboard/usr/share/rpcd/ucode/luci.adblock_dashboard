@@ -22,7 +22,7 @@ import { popen, readfile, stat, writefile } from 'fs';
 const TAG_CONFIG = 'adblock-dashboard';
 const TAG_CONFIG_PATH = '/etc/config/adblock-dashboard';
 const MAX_LOG_BYTES = 2097152;
-const MAX_LOG_LINES = 20000;
+const MAX_LOG_LINES = 12000;
 const MAX_EVENTS = 10000;
 const MAX_PENDING = 96;
 const MAX_ANSWERS = 3;
@@ -31,15 +31,10 @@ const MAX_DEVICES = 200;
 const MAX_PAGE_SIZE = 100;
 const MAX_TAGS_PER_DEVICE = 8;
 const MAX_FILE_BYTES = 262144;
-const CACHE_TTL_S = 8;
+const CACHE_TTL_S = 9;
 const DEVICE_CACHE_TTL_S = 15;
 
 // Precompiled patterns (avoid per-line musl regex compilation cost).
-const RE_LOG_STD = /^([A-Z][a-z]{2}[ \t]+[A-Z][a-z]{2}[ \t]+[0-9]{1,2}[ \t]+([0-9]{2}:[0-9]{2}:[0-9]{2})[ \t]+[0-9]{4}|[A-Z][a-z]{2}[ \t]+[0-9]{1,2}[ \t]+([0-9]{2}:[0-9]{2}:[0-9]{2})|[0-9]{4}-[0-9]{2}-[0-9]{2}T([0-9]{2}:[0-9]{2}:[0-9]{2})[^ \t]*)[ \t]+[^ \t]+[ \t]+dnsmasq(-[A-Za-z0-9_.-]+)?\[([0-9]+)\]:[ \t]+(.+)$/;
-const RE_EXTRA = /^([0-9]+)[ \t]+([0-9A-Fa-f:.%-]+)\/([0-9]+)(\/[A-Za-z0-9]+)?[ \t]+(.+)$/;
-const RE_QUERY = /^query\[([^\]]+)\][ \t]+([^ \t]+)[ \t]+from[ \t]+([0-9A-Fa-f:.%-]+)$/;
-const RE_FORWARDED = /^forwarded[ \t]+([^ \t]+)[ \t]+to[ \t]+([0-9A-Fa-f:.%#-]+)$/;
-const RE_ANSWER = /^(config|reply|cached-stale|cached-neg|cached|\/[^ \t]+)[ \t]+([^ \t]+)[ \t]+is[ \t]+(.+)$/;
 const RE_MAC_COLON = /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/;
 const RE_MAC_DASH = /^[0-9a-f]{2}(-[0-9a-f]{2}){5}$/;
 const RE_MAC_DOTS = /^[0-9a-f]{4}\.[0-9a-f]{4}\.[0-9a-f]{4}$/;
@@ -60,8 +55,6 @@ const RE_DNSMASQ_CONF_EXTRA = /^[ \t]*log-queries[ \t]*=[ \t]*(extra|proto)[ \t]
 const RE_DOMAIN = /^[a-z0-9_.-]+$/;
 const RE_TOKEN_KV = /^(status|device|tag|ip|mac|domain|url|type|response|origin):(.+)$/;
 const RE_NEIGH6 = /^([0-9A-Fa-f:]+)[ \t]+.*lladdr[ \t]+([0-9A-Fa-f:.-]+)/;
-const RE_CNAME_VAL = /^<CNAME>$/i;
-const RE_NODATA = /^NODATA(-IPv[46])?$/i;
 
 let log_cache = null;
 let dev_cache = null;
@@ -104,7 +97,9 @@ function norm_domain(v) {
 	if (type(v) != 'string')
 		return '';
 	let s = lc(trim(v));
-	s = replace(s, RE_TRIM_DOTS, '');
+	let n = length(s);
+	if (n && (ord(s, 0) == 46 || ord(s, n - 1) == 46))
+		s = replace(s, RE_TRIM_DOTS, '');
 	return s;
 }
 
@@ -358,20 +353,23 @@ function set_mac_name(mac_name, mac, name, source, prio) {
 
 function read_ipv6_neighbors() {
 	let out = [];
-	let bin = stat('/sbin/ip') ? '/sbin/ip' : (stat('/usr/sbin/ip') ? '/usr/sbin/ip' : null);
+	let bin = stat('/sbin/ip') ? '/sbin/ip' : (stat('/usr/sbin/ip') ? '/usr/sbin/ip' : (stat('/bin/ip') ? '/bin/ip' : (stat('/usr/bin/ip') ? '/usr/bin/ip' : null)));
 	if (!bin)
 		return out;
 	let p = popen(bin + ' -6 neigh show', 'r');
 	if (!p)
 		return out;
-	let buf = '';
-	while (length(buf) < MAX_FILE_BYTES) {
+	let chunks = [];
+	let buf_bytes = 0;
+	while (buf_bytes < MAX_FILE_BYTES) {
 		let chunk = p.read(16384);
 		if (type(chunk) != 'string' || !length(chunk))
 			break;
-		buf += chunk;
+		push(chunks, chunk);
+		buf_bytes += length(chunk);
 	}
 	p.close();
+	let buf = length(chunks) ? join('', chunks) : '';
 	for (let line in split(buf, '\n')) {
 		let m = match(trim(line), RE_NEIGH6);
 		if (!m)
@@ -495,8 +493,13 @@ function load_device_context(force) {
 				continue;
 			let ip = norm_ip(parts[0]);
 			let name = clean_hostname(parts[1]);
-			if (length(name))
-				register_host_name(local_hosts, name, dnsmasq_domain);
+			for (let i = 1; i < length(parts); i++) {
+				if (substr(parts[i], 0, 1) == '#')
+					break;
+				let h = clean_hostname(parts[i]);
+				if (length(h))
+					register_host_name(local_hosts, h, dnsmasq_domain);
+			}
 			if (length(ip))
 				set_device_entry(ip_map, ip, name, '', 'dhcp6', 25);
 		}
@@ -550,7 +553,7 @@ function load_device_context(force) {
 		}
 	}
 
-	// Backfill IPv6 -> MAC -> DHCP/static name from the kernel IPv6 neighbor table.
+	// Backfill IPv6 -> MAC from the kernel IPv6 neighbor table.
 	for (let pair in read_ipv6_neighbors()) {
 		let ip = pair[0];
 		let mac = pair[1];
@@ -558,6 +561,23 @@ function load_device_context(force) {
 			set_device_entry(ip_map, ip, mac_name[mac].name, mac, mac_name[mac].source, mac_name[mac].prio);
 		else
 			set_device_entry(ip_map, ip, '', mac, 'ip', 99);
+	}
+
+	// Propagate hostnames learned from odhcpd, /etc/hosts, or config domain across
+	// all IPv4/IPv6 addresses sharing the same MAC (regardless of neighbor ordering).
+	for (let _, entry in ip_map) {
+		if (length(entry.mac) && length(entry.name))
+			set_mac_name(mac_name, entry.mac, entry.name, entry.source, entry.prio);
+	}
+	for (let _, entry in ip_map) {
+		if (length(entry.mac) && mac_name[entry.mac]) {
+			let mn = mac_name[entry.mac];
+			if (!length(entry.name) || mn.prio < entry.prio) {
+				entry.name = mn.name;
+				entry.source = mn.source;
+				entry.prio = mn.prio;
+			}
+		}
 	}
 
 	// Merge router loopback entry cleanly.
@@ -707,11 +727,34 @@ function finalize_response(ev) {
 	return '';
 }
 
+function is_ipv4_str(s) {
+	let n = length(s);
+	if (n < 7 || n > 15)
+		return false;
+	let dots = 0;
+	for (let i = 0; i < n; i++) {
+		let c = ord(s, i);
+		if (c == 46)
+			dots++;
+		else if (c < 48 || c > 57)
+			return false;
+	}
+	return dots == 3;
+}
+
+function is_cname_target_val(aval) {
+	if (!length(aval) || index(aval, ':') >= 0 || is_ipv4_str(aval))
+		return false;
+	let u = uc(aval);
+	return (u != 'NXDOMAIN' && u != 'REFUSED' && u != 'NODATA' && u != 'NODATA-IPV4' && u != 'NODATA-IPV6');
+}
+
 function classify_answer(ev, kind, domain, answer, blocked_domains, ctx) {
-	let is_cname = match(answer, RE_CNAME_VAL) != null;
-	let is_nodata = match(answer, RE_NODATA) != null;
-	let is_nx = (uc(answer) == 'NXDOMAIN');
-	let is_refused = (uc(answer) == 'REFUSED');
+	let is_cname = (answer == '<CNAME>');
+	let u = is_cname ? '' : uc(answer);
+	let is_nodata = (u == 'NODATA' || u == 'NODATA-IPV4' || u == 'NODATA-IPV6');
+	let is_nx = (u == 'NXDOMAIN');
+	let is_refused = (u == 'REFUSED');
 	let clean_ans = is_cname ? 'CNAME' : answer;
 
 	if (index(kind, '/') == 0) {
@@ -827,28 +870,117 @@ function classify_answer(ev, kind, domain, answer, blocked_domains, ctx) {
 	append_response(ev, clean_ans);
 }
 
-function push_event(events, ev, allowlist) {
-	if (!ev || !ev.status)
-		return;
-	let resp = finalize_response(ev);
-	let item = {
-		seq: ev.seq ?? 0,
-		ts: ev.ts,
-		client_ip: ev.ip,
-		domain: ev.domain,
-		qtype: ev.qtype,
-		response: resp,
-		origin: ev.origin ?? '',
-		status: ev.status,
-		allowlisted: matches_allowlist(ev.domain, allowlist)
-	};
-	push(events, item);
-	if (length(events) > MAX_EVENTS)
-		shift(events);
+function parse_log_prefix(line) {
+	let br = index(line, ']: ');
+	if (br < 8)
+		return null;
+	let head = substr(line, 0, br);
+	let lb = rindex(head, '[');
+	if (lb < 7)
+		return null;
+	let sp = rindex(substr(head, 0, lb), ' ');
+	let prog = (sp >= 0) ? substr(head, sp + 1, lb - sp - 1) : substr(head, 0, lb);
+	if (prog != 'dnsmasq' && (index(prog, 'dnsmasq-') != 0 || prog == 'dnsmasq-dhcp' || prog == 'dnsmasq-tftp'))
+		return null;
+	let pid = substr(head, lb + 1);
+	if (!length(pid))
+		return null;
+	let msg = trim(substr(line, br + 3));
+	let colon = index(head, ':');
+	let ts = (colon >= 2 && colon + 6 <= lb) ? substr(head, colon - 2, 8) : '';
+	return [ ts, pid, msg ];
+}
+
+function is_all_digits(s) {
+	let n = length(s);
+	if (!n)
+		return false;
+	for (let i = 0; i < n; i++) {
+		let c = ord(s, i);
+		if (c < 48 || c > 57)
+			return false;
+	}
+	return true;
+}
+
+function parse_extra_prefix(msg) {
+	let sp1 = index(msg, ' ');
+	if (sp1 <= 0 || sp1 > 16)
+		return null;
+	let serial = substr(msg, 0, sp1);
+	if (!is_all_digits(serial))
+		return null;
+	let mlen = length(msg);
+	let i1 = sp1 + 1;
+	while (i1 < mlen && (ord(msg, i1) == 32 || ord(msg, i1) == 9))
+		i1++;
+	let tail1 = substr(msg, i1);
+	let sp2 = index(tail1, ' ');
+	if (sp2 <= 0)
+		return null;
+	let addr = substr(tail1, 0, sp2);
+	let sl = index(addr, '/');
+	if (sl <= 0 || sl + 1 >= length(addr))
+		return null;
+	let p0 = ord(addr, sl + 1);
+	if (p0 < 48 || p0 > 57)
+		return null;
+	let client_ip = substr(addr, 0, sl);
+	let rest = trim(substr(tail1, sp2 + 1));
+	if (!length(rest))
+		return null;
+	return [ serial, client_ip, rest ];
+}
+
+function parse_query_msg(s) {
+	if (substr(s, 0, 6) != 'query[')
+		return null;
+	let rb = index(s, '] ');
+	if (rb <= 6)
+		return null;
+	let fi = index(s, ' from ');
+	if (fi <= rb + 2)
+		return null;
+	let qtype = substr(s, 6, rb - 6);
+	let domain = trim(substr(s, rb + 2, fi - rb - 2));
+	let from_ip = trim(substr(s, fi + 6));
+	if (!length(domain) || !length(from_ip))
+		return null;
+	return [ qtype, domain, from_ip ];
+}
+
+function parse_forwarded_msg(s) {
+	if (substr(s, 0, 10) != 'forwarded ')
+		return null;
+	let ti = index(s, ' to ');
+	if (ti <= 10)
+		return null;
+	let domain = trim(substr(s, 10, ti - 10));
+	let upstream = trim(substr(s, ti + 4));
+	if (!length(domain) || !length(upstream))
+		return null;
+	return [ domain, upstream ];
+}
+
+function parse_answer_msg(s) {
+	let sp1 = index(s, ' ');
+	if (sp1 <= 0)
+		return null;
+	let kind = substr(s, 0, sp1);
+	if (kind != 'config' && kind != 'reply' && kind != 'cached' && kind != 'cached-stale' && kind != 'cached-neg' && ord(kind, 0) != 47)
+		return null;
+	let isi = index(s, ' is ');
+	if (isi <= sp1 + 1)
+		return null;
+	let adom = trim(substr(s, sp1 + 1, isi - sp1 - 1));
+	let aval = trim(substr(s, isi + 4));
+	if (!length(adom) || !length(aval))
+		return null;
+	return [ kind, adom, aval ];
 }
 
 function parse_dnsmasq_log(text, cfg, ctx) {
-	let events = [];
+	let created = [];
 	let blocked_domains = {};
 	let pending_extra = {};
 	let pending_std = [];
@@ -856,18 +988,17 @@ function parse_dnsmasq_log(text, cfg, ctx) {
 	let last_cname_std = {};
 	let detected_extra = false;
 	let allowlist = cfg.allowed_domain;
+	let allow_memo = {};
 	let seq = 0;
 
-	function flush_ev(ev) {
-		if (!ev)
-			return;
-		if (ev.status)
-			push_event(events, ev, allowlist);
-		else if (ev.forwarded) {
-			ev.status = 'allowed';
-			ev.origin = 'forwarded';
-			push_event(events, ev, allowlist);
-		}
+	function is_allowlisted(domain) {
+		if (!length(allowlist) || !length(domain))
+			return false;
+		if (exists(allow_memo, domain))
+			return allow_memo[domain];
+		let res = matches_allowlist(domain, allowlist);
+		allow_memo[domain] = res;
+		return res;
 	}
 
 	function find_pending_std(pid, domain) {
@@ -882,42 +1013,52 @@ function parse_dnsmasq_log(text, cfg, ctx) {
 	}
 
 	for (let line in split(text, '\n')) {
-		let ml = match(line, RE_LOG_STD);
-		if (!ml)
+		let pf = parse_log_prefix(line);
+		if (!pf)
 			continue;
-		let ts = ml[2] ?? ml[3] ?? ml[4] ?? '';
-		let pid = ml[6];
-		let msg = trim(ml[7]);
+		let ts = pf[0];
+		let pid = pf[1];
+		let msg = pf[2];
 
-		let me = match(msg, RE_EXTRA);
+		// Fast-skip DHCP and non-query dnsmasq chatter before parsing.
+		let has_q = (index(msg, 'query[') >= 0);
+		let has_fwd = (!has_q && index(msg, 'forwarded ') >= 0);
+		let has_ans = (!has_q && !has_fwd && index(msg, ' is ') >= 0);
+		if (!has_q && !has_fwd && !has_ans)
+			continue;
+
+		let c0 = length(msg) ? ord(msg, 0) : 0;
+		let me = (c0 >= 48 && c0 <= 57) ? parse_extra_prefix(msg) : null;
 		if (me) {
 			detected_extra = true;
-			let key = pid + ':' + me[1];
-			let client_ip = norm_ip(me[2]);
-			let rest = me[5];
+			let key = pid + ':' + me[0];
+			let client_ip = me[1];
+			let rest = me[2];
 
-			let mq = match(rest, RE_QUERY);
-			if (mq) {
-				if (pending_extra[key])
-					flush_ev(pending_extra[key]);
-				pending_extra[key] = {
-					seq: ++seq,
-					ts,
-					pid,
-					serial: me[1],
-					qtype: mq[1],
-					domain: norm_domain(mq[2]),
-					ip: length(client_ip) ? client_ip : norm_ip(mq[3]),
-					forwarded: false,
-					upstream: '',
-					answers: [],
-					answer_count: 0,
-					target: '',
-					cname_target: '',
-					awaiting_cname: false,
-					status: null,
-					origin: ''
-				};
+			if (has_q) {
+				let mq = parse_query_msg(rest);
+				if (mq) {
+					let ev = {
+						seq: ++seq,
+						ts,
+						pid,
+						serial: me[0],
+						qtype: mq[0],
+						domain: norm_domain(mq[1]),
+						ip: length(client_ip) ? client_ip : mq[2],
+						forwarded: false,
+						upstream: '',
+						answers: [],
+						answer_count: 0,
+						target: '',
+						cname_target: '',
+						awaiting_cname: false,
+						status: null,
+						origin: ''
+					};
+					pending_extra[key] = ev;
+					push(created, ev);
+				}
 				continue;
 			}
 
@@ -925,19 +1066,21 @@ function parse_dnsmasq_log(text, cfg, ctx) {
 			if (!ev)
 				continue;
 
-			let mf = match(rest, RE_FORWARDED);
-			if (mf) {
-				ev.forwarded = true;
-				ev.upstream = mf[2];
+			if (has_fwd) {
+				let mf = parse_forwarded_msg(rest);
+				if (mf) {
+					ev.forwarded = true;
+					ev.upstream = mf[1];
+				}
 				continue;
 			}
 
-			let ma = match(rest, RE_ANSWER);
+			let ma = parse_answer_msg(rest);
 			if (ma) {
-				let kind = ma[1];
-				let adom = norm_domain(ma[2]);
-				let aval = trim(ma[3]);
-				if (match(aval, RE_CNAME_VAL)) {
+				let kind = ma[0];
+				let adom = norm_domain(ma[1]);
+				let aval = ma[2];
+				if (aval == '<CNAME>') {
 					ev.awaiting_cname = true;
 					if (ev.status == null && kind == 'config') {
 						ev.status = 'rewritten';
@@ -950,7 +1093,7 @@ function parse_dnsmasq_log(text, cfg, ctx) {
 					ev.target = adom;
 					ev.awaiting_cname = false;
 				}
-				else if (!length(ev.cname_target) && adom == ev.domain && !match(aval, RE_IPV4) && index(aval, ':') < 0 && uc(aval) != 'NXDOMAIN' && uc(aval) != 'REFUSED' && !match(aval, RE_NODATA)) {
+				else if (!length(ev.cname_target) && adom == ev.domain && is_cname_target_val(aval)) {
 					ev.cname_target = aval;
 					ev.target = norm_domain(aval);
 				}
@@ -961,51 +1104,56 @@ function parse_dnsmasq_log(text, cfg, ctx) {
 		}
 
 		// Standard log-queries format.
-		let mq = match(msg, RE_QUERY);
-		if (mq) {
-			let qev = {
-				seq: ++seq,
-				ts,
-				pid,
-				qtype: mq[1],
-				domain: norm_domain(mq[2]),
-				ip: norm_ip(mq[3]),
-				forwarded: false,
-				upstream: '',
-				answers: [],
-				answer_count: 0,
-				target: '',
-				cname_target: '',
-				awaiting_cname: false,
-				status: null,
-				origin: ''
-			};
-			push(pending_std, qev);
-			if (length(pending_std) > MAX_PENDING)
-				flush_ev(shift(pending_std));
-			continue;
-		}
-
-		let mf = match(msg, RE_FORWARDED);
-		if (mf) {
-			let fdom = norm_domain(mf[1]);
-			let idx = find_pending_std(pid, fdom);
-			if (idx >= 0) {
-				pending_std[idx].forwarded = true;
-				pending_std[idx].upstream = mf[2];
+		if (has_q) {
+			let mq = parse_query_msg(msg);
+			if (mq) {
+				let qev = {
+					seq: ++seq,
+					ts,
+					pid,
+					qtype: mq[0],
+					domain: norm_domain(mq[1]),
+					ip: mq[2],
+					forwarded: false,
+					upstream: '',
+					answers: [],
+					answer_count: 0,
+					target: '',
+					cname_target: '',
+					awaiting_cname: false,
+					status: null,
+					origin: ''
+				};
+				push(created, qev);
+				push(pending_std, qev);
+				if (length(pending_std) > MAX_PENDING)
+					shift(pending_std);
 			}
 			continue;
 		}
 
-		let ma = match(msg, RE_ANSWER);
+		if (has_fwd) {
+			let mf = parse_forwarded_msg(msg);
+			if (mf) {
+				let fdom = norm_domain(mf[0]);
+				let idx = find_pending_std(pid, fdom);
+				if (idx >= 0) {
+					pending_std[idx].forwarded = true;
+					pending_std[idx].upstream = mf[1];
+				}
+			}
+			continue;
+		}
+
+		let ma = parse_answer_msg(msg);
 		if (ma) {
-			let kind = ma[1];
-			let adom = norm_domain(ma[2]);
-			let aval = trim(ma[3]);
+			let kind = ma[0];
+			let adom = norm_domain(ma[1]);
+			let aval = ma[2];
 
 			// If previous line for this PID was `is <CNAME>`, attach the target record to that query.
 			let cev = last_cname_std[pid];
-			if (cev && cev.awaiting_cname && !match(aval, RE_CNAME_VAL)) {
+			if (cev && cev.awaiting_cname && aval != '<CNAME>') {
 				if (adom != cev.domain && !length(cev.cname_target)) {
 					cev.cname_target = adom;
 					cev.target = adom;
@@ -1019,7 +1167,7 @@ function parse_dnsmasq_log(text, cfg, ctx) {
 			let idx = find_pending_std(pid, adom);
 			if (idx >= 0) {
 				let ev = pending_std[idx];
-				if (match(aval, RE_CNAME_VAL)) {
+				if (aval == '<CNAME>') {
 					ev.awaiting_cname = true;
 					last_cname_std[pid] = ev;
 					if (ev.status == null && kind == 'config') {
@@ -1028,7 +1176,7 @@ function parse_dnsmasq_log(text, cfg, ctx) {
 					}
 					continue;
 				}
-				if (adom == ev.domain && !match(aval, RE_IPV4) && index(aval, ':') < 0 && uc(aval) != 'NXDOMAIN' && uc(aval) != 'REFUSED' && !match(aval, RE_NODATA)) {
+				if (adom == ev.domain && is_cname_target_val(aval)) {
 					ev.cname_target = aval;
 					ev.target = norm_domain(aval);
 				}
@@ -1040,7 +1188,7 @@ function parse_dnsmasq_log(text, cfg, ctx) {
 			// Merge consecutive multi-answer lines belonging to the just-resolved query.
 			let last = last_resolved_std[pid];
 			if (last && (last.domain == adom || (length(last.target) && last.target == adom))) {
-				if (!match(aval, RE_CNAME_VAL)) {
+				if (aval != '<CNAME>') {
 					if (!length(last.ev.cname_target) && adom != last.domain)
 						last.ev.cname_target = adom;
 					classify_answer(last.ev, kind, last.domain, aval, blocked_domains, ctx);
@@ -1049,15 +1197,31 @@ function parse_dnsmasq_log(text, cfg, ctx) {
 		}
 	}
 
-	for (let _, ev in pending_extra)
-		flush_ev(ev);
-	for (let ev in pending_std)
-		flush_ev(ev);
-
-	// Sort newest first by original log sequence number.
-	sort(events, (a, b) => (b.seq ?? 0) - (a.seq ?? 0));
-	if (length(events) > MAX_EVENTS)
-		events = slice(events, 0, MAX_EVENTS);
+	// Emit newest-first directly from `created` (already strictly ordered by seq)
+	// without an O(N log N) sort or O(N) array shift.
+	let events = [];
+	for (let i = length(created) - 1; i >= 0; i--) {
+		let ev = created[i];
+		if (!ev.status) {
+			if (!ev.forwarded)
+				continue;
+			ev.status = 'allowed';
+			ev.origin = 'forwarded';
+		}
+		push(events, {
+			seq: ev.seq ?? 0,
+			ts: ev.ts,
+			client_ip: ev.ip,
+			domain: ev.domain,
+			qtype: ev.qtype,
+			response: finalize_response(ev),
+			origin: ev.origin ?? '',
+			status: ev.status,
+			allowlisted: is_allowlisted(ev.domain)
+		});
+		if (length(events) >= MAX_EVENTS)
+			break;
+	}
 
 	return { events, detected_extra };
 }
@@ -1082,11 +1246,15 @@ function get_snapshot(force) {
 
 	let parsed = parse_dnsmasq_log(raw.text, cfg, ctx);
 	let summary = { total: 0, allowed: 0, blocked: 0, rewritten: 0, allowlisted: 0 };
-	let dom_map = {}, blk_map = {}, rew_map = {}, cli_map = {}, tag_map = {};
+	let dom_map = {}, blk_map = {}, rew_map = {}, cli_map = {}, tag_map = {}, dev_memo = {};
 	let rows = [];
 
 	for (let ev in parsed.events) {
-		let dev = resolve_device(ev.client_ip, ctx);
+		let dev = dev_memo[ev.client_ip];
+		if (!dev) {
+			dev = resolve_device(ev.client_ip, ctx);
+			dev_memo[ev.client_ip] = dev;
+		}
 		let row = {
 			ts: ev.ts,
 			device: dev.name,
@@ -1201,13 +1369,13 @@ function get_snapshot(force) {
 
 	let top_blocked = [];
 	for (let d, n in blk_map)
-		push(top_blocked, { domain: d, count: n, allowlisted: matches_allowlist(d, cfg.allowed_domain) });
+		push(top_blocked, { domain: d, count: n, allowlisted: dom_map[d] ? dom_map[d].allowlisted : false });
 	sort(top_blocked, (a, b) => b.count - a.count || (a.domain < b.domain ? -1 : (a.domain > b.domain ? 1 : 0)));
 	top_blocked = slice(top_blocked, 0, MAX_TOP);
 
 	let top_rewritten = [];
 	for (let d, n in rew_map)
-		push(top_rewritten, { domain: d, count: n, allowlisted: matches_allowlist(d, cfg.allowed_domain) });
+		push(top_rewritten, { domain: d, count: n, allowlisted: dom_map[d] ? dom_map[d].allowlisted : false });
 	sort(top_rewritten, (a, b) => b.count - a.count || (a.domain < b.domain ? -1 : (a.domain > b.domain ? 1 : 0)));
 	top_rewritten = slice(top_rewritten, 0, MAX_TOP);
 
@@ -1323,6 +1491,9 @@ function filter_rows(rows, args) {
 	let allowlist = (type(args.allowlist) == 'string') ? lc(trim(args.allowlist)) : 'all';
 	let search = (type(args.search) == 'string') ? lc(trim(args.search)) : '';
 	let tokens = length(search) ? filter(split(search, RE_SPACES), (t) => length(t) > 0) : [];
+
+	if ((status == 'all' || status == '') && !length(device) && !length(tag) && !length(domain) && (allowlist == 'all' || allowlist == '') && !length(tokens))
+		return rows;
 
 	let out = [];
 	for (let row in rows) {

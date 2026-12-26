@@ -272,6 +272,9 @@ test('package layout, LF line endings, metadata, ACL isolation, and security con
 	assert.equal(keep, '/etc/config/adblock-dashboard');
 	assert.equal(fs.existsSync(path.join(PKG, 'etc', 'config', 'adblock-dashboard')), false, 'must not ship static config that overwrites user tags on upgrade');
 
+	const postInstall = fs.readFileSync(postInstallPath, 'utf8');
+	assert.match(postInstall, /\/etc\/init\.d\/rpcd restart/, 'restarts rpcd on install/upgrade so rpcd-mod-ucode reloads updated script');
+
 	const ucode = fs.readFileSync(ucodePath, 'utf8');
 	assert.match(ucode, /popen\(bin \+ ' -l ' \+ MAX_LOG_LINES \+ ' -e dnsmasq', 'r'\)/, 'bounds in-memory logread with fixed -l limit');
 	assert.match(ucode, /let chunks = \[\];[\s\S]*join\('', chunks\)/, 'avoids per-chunk 2 MiB substr copies');
@@ -280,16 +283,22 @@ test('package layout, LF line endings, metadata, ACL isolation, and security con
 	assert.match(ucode, /read_ipv6_neighbors\(\)/, 'maps IPv6 SLAAC/ULA addresses to MAC via neighbor table');
 	assert.match(ucode, /function canon_ip\(v\)/, 'canonicalizes IPv6 addresses before map lookup');
 	assert.match(ucode, /set_mac_name\(mac_name, mac, name, 'lease', 20\)/, 'populates MAC-to-hostname map from active DHCP leases for IPv6 matching');
+	assert.match(ucode, /set_mac_name\(mac_name, entry\.mac, entry\.name, entry\.source, entry\.prio\)/, 'propagates odhcpd and hosts names across IPv4/IPv6 addresses sharing a MAC');
+	assert.match(ucode, /function parse_log_prefix\(line\)/, 'uses fast string prefix slicing instead of backtracking outer regex');
+	assert.match(ucode, /function parse_extra_prefix\(msg\)/, 'parses log-queries=extra lines with string slicing instead of musl regex');
+	assert.match(ucode, /function parse_query_msg\(s\)/, 'parses query lines with string slicing instead of musl regex');
+	assert.match(ucode, /function parse_answer_msg\(s\)/, 'parses answer lines with string slicing instead of musl regex');
+	assert.match(ucode, /for \(let i = length\(created\) - 1; i >= 0; i--\)/, 'emits events newest-first directly without O(N log N) sort');
+	assert.match(ucode, /dev_memo\[ev\.client_ip\]/, 'memoizes device resolution per client IP');
+	assert.match(ucode, /allow_memo\[domain\]/, 'memoizes allow-list checks per domain');
 	assert.equal(/system\s*\(|logfacility|\/var\/log/.test(ucode), false, 'must remain strictly in-memory with no shell execution');
 	assert.equal(/\\x00/.test(ucode), false, 'avoids NUL byte in POSIX regex literals');
 	assert.equal(/\(\?:/.test(ucode), false, 'avoids non-capturing groups (?:...) unsupported by musl POSIX ERE');
-	assert.match(ucode, /let pid = ml\[6\];[\s\S]*let msg = trim\(ml\[7\]\);/, 'RE_LOG_STD capture indices match POSIX groups');
-	assert.match(ucode, /let rest = me\[5\];/, 'RE_EXTRA capture index matches POSIX groups');
 	assert.match(ucode, /return\s*\{\s*'luci\.adblock_dashboard'\s*:\s*methods\s*\}/);
 	assert.match(ucode, /TAG_CONFIG\s*=\s*'adblock-dashboard'/);
 	assert.equal(/allowlist_add|allowlist_remove/.test(ucode), false, 'adblock-fast allow list remains strictly read-only');
 	assert.match(ucode, /is_local_host\(domain, ctx\)[\s\S]*ev\.status = 'allowed'/, 'local/.lan hostnames count as allowed');
-	assert.match(ucode, /if \(dropped\.status\)|flush_ev\(shift\(pending_std\)\)/, 'flushes resolved std entries before dropping');
+	assert.match(ucode, /push\(created, qev\);[\s\S]*if \(length\(pending_std\) > MAX_PENDING\)/, 'retains std queries in created list even when evicted from pending_std');
 
 	const feed = JSON.parse(fs.readFileSync(path.join(ROOT, 'feed.json'), 'utf8'));
 	assert.equal(feed.openwrt_series, '25.12', 'feed pins openwrt_series for upstream series-tagged assets');
@@ -297,7 +306,7 @@ test('package layout, LF line endings, metadata, ACL isolation, and security con
 	const pkg = feed.packages.find((p) => p.name === 'luci-app-adblock-fast-dashboard');
 	assert.ok(pkg, 'feed.json contains luci-app-adblock-fast-dashboard');
 	assert.equal(pkg.local.arch, 'noarch');
-	assert.equal(pkg.local.revision, 2);
+	assert.equal(pkg.local.revision, 4);
 	for (const dep of ['luci-base', 'rpcd-mod-ucode', 'ucode-mod-fs', 'ucode-mod-uci']) {
 		assert.match(pkg.local.depends, new RegExp(`\\b${dep}\\b`));
 	}
@@ -313,6 +322,7 @@ test('package layout, LF line endings, metadata, ACL isolation, and security con
 
 	const css = fs.readFileSync(cssPath, 'utf8');
 	assert.match(css, /\.abfd-root\s*\{[\s\S]*--background-color-high[\s\S]*--success-color-high[\s\S]*--error-color-high/);
+	assert.match(css, /\.abfd-root button\.abfd-kpi[\s\S]*flex-direction:\s*column[\s\S]*height:\s*auto[\s\S]*min-height:\s*98px/);
 	assert.match(css, /\.abfd-status-pill\.is-allowed/);
 	assert.match(css, /\.abfd-status-pill\.is-blocked/);
 	assert.match(css, /\.abfd-status-pill\.is-rewritten/);
@@ -377,6 +387,11 @@ test('dashboard view renders 4 status-only columns, scoped CSS, filters, paginat
 			ts: '10:52:10', device: 'NAS', device_id: 'aa:bb:cc:dd:ee:03', auto_name: 'NAS',
 			ip: '192.168.1.30', mac: 'aa:bb:cc:dd:ee:03', source: 'lease', tags: [],
 			domain: 'nas.lan', qtype: 'A', response: '192.168.1.30', origin: 'local', status: 'allowed', allowlisted: true
+		},
+		{
+			ts: '10:52:09', device: 'fd68:83c6:15ac:0:cd76:a10:a47c:4985', device_id: 'd2:4c:d4:69:2c:4f', auto_name: '',
+			ip: 'fd68:83c6:15ac:0:cd76:a10:a47c:4985', mac: 'd2:4c:d4:69:2c:4f', source: 'ip', tags: [],
+			domain: 'example.com', qtype: 'AAAA', response: '2606:2800:220:1:248:1893:25c8:1946', origin: 'upstream', status: 'allowed', allowlisted: false
 		}
 	];
 
@@ -447,13 +462,17 @@ test('dashboard view renders 4 status-only columns, scoped CSS, filters, paginat
 	assert.deepEqual(headers, ['Device', 'URL', 'Response', 'Status']);
 
 	const statusPills = root.querySelectorAll('.abfd-status-pill');
-	assert.equal(statusPills.length, 3);
+	assert.equal(statusPills.length, 4);
 	assert.ok(statusPills[0].classList.contains('is-blocked'));
 	assert.ok(statusPills[1].classList.contains('is-rewritten'));
 	assert.ok(statusPills[2].classList.contains('is-allowed'));
+	assert.ok(statusPills[3].classList.contains('is-allowed'));
+
+	// Verify IP-only row with neighbor-table MAC shows MAC subtitle
+	const bodyRows = root.querySelector('tbody').querySelectorAll('tr');
+	assert.match(bodyRows[3].children[0].textContent, /d2:4c:d4:69:2c:4f/, 'shows MAC subtitle when source is ip');
 
 	// Verify status column has no action buttons
-	const bodyRows = root.querySelector('tbody').querySelectorAll('tr');
 	for (const tr of bodyRows) {
 		const statusCell = tr.children[3];
 		assert.equal(statusCell.querySelectorAll('button').length, 0, 'status cell must stay status-only');

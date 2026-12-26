@@ -854,6 +854,7 @@ function createController(initial, opts) {
 				const showIpSub = (row.ip && row.ip !== row.device);
 				const devSubParts = [];
 				if (showIpSub) devSubParts.push(el('span', { class: 'abfd-mono', text: row.ip }));
+				if (row.source === 'ip' && row.mac) devSubParts.push(el('span', { class: 'abfd-mono', text: row.mac }));
 				devSubParts.push(el('span', { text: model.describeSource(row.source) }));
 
 				const statusCls = row.status === 'blocked' ? 'is-blocked' : (row.status === 'rewritten' ? 'is-rewritten' : 'is-allowed');
