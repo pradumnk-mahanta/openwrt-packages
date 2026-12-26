@@ -13,3 +13,8 @@ fi
 if [ ! -e "$env_file" ] && [ ! -L "$env_file" ]; then
 	: > "$env_file"
 fi
+
+if [ -z "${IPKG_INSTROOT:-}" ] && [ -s "$env_file" ] && [ -x /etc/init.d/pangolin ]; then
+	/etc/init.d/pangolin enable
+	/etc/init.d/pangolin start
+fi
