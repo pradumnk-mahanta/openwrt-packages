@@ -1,0 +1,1131 @@
+/*
+ * Shared RPC data layer, UI controller, and DOM renderer for
+ * LuCI Adblock Fast Dashboard (Services -> Adblock Fast Dashboard).
+ *
+ * Read-only toward adblock-fast, dhcp, and system configs.
+ * Strictly reads in-memory logread telemetry via luci.adblock_dashboard.
+ * Only isolated custom device tags/labels (/etc/config/adblock-dashboard) are editable.
+ */
+'use strict';
+'require baseclass';
+'require rpc';
+'require poll';
+'require adblock-dashboard.model as model';
+
+const POLL_INTERVAL_S = 10;
+const SEARCH_DEBOUNCE_MS = 150;
+const COLOR_SLOTS = 6;
+
+const callStats = rpc.declare({
+	object: 'luci.adblock_dashboard',
+	method: 'stats',
+	expect: { '': {} }
+});
+
+const callQuery = rpc.declare({
+	object: 'luci.adblock_dashboard',
+	method: 'query',
+	params: ['page', 'page_size', 'search', 'status', 'device', 'tag', 'domain', 'allowlist'],
+	expect: { '': {} }
+});
+
+const callTags = rpc.declare({
+	object: 'luci.adblock_dashboard',
+	method: 'tags',
+	expect: { '': {} }
+});
+
+const callSetDeviceTags = rpc.declare({
+	object: 'luci.adblock_dashboard',
+	method: 'set_device_tags',
+	params: ['key', 'mac', 'ip', 'label', 'tags'],
+	expect: { '': {} }
+});
+
+const callDeleteDeviceTags = rpc.declare({
+	object: 'luci.adblock_dashboard',
+	method: 'delete_device_tags',
+	params: ['key'],
+	expect: { '': {} }
+});
+
+function cssUrl() {
+	const base = (typeof L !== 'undefined' && L.resource) ? L.resource('adblock-dashboard/dashboard.css') : '/luci-static/resources/adblock-dashboard/dashboard.css';
+	const ver = (typeof L !== 'undefined' && L.env && L.env.resource_version) ? ('?v=' + encodeURIComponent(L.env.resource_version)) : '';
+	return base + ver;
+}
+
+function warmCss() {
+	if (typeof window !== 'undefined' && typeof window.fetch === 'function') {
+		try {
+			return Promise.resolve(window.fetch(cssUrl(), { credentials: 'same-origin' })).catch(() => null);
+		}
+		catch (e) {
+			return Promise.resolve(null);
+		}
+	}
+	return Promise.resolve(null);
+}
+
+function el(tag, attrs, children) {
+	const node = document.createElement(tag);
+	if (attrs && typeof attrs === 'object') {
+		for (const k of Object.keys(attrs)) {
+			const v = attrs[k];
+			if (v == null || v === false) continue;
+			if (k === 'class') node.className = String(v);
+			else if (k === 'text') node.textContent = String(v);
+			else if (k === 'title') node.setAttribute('title', String(v));
+			else if (k === 'value') node.value = String(v);
+			else if (k === 'disabled') {
+				node.disabled = Boolean(v);
+				if (v) node.setAttribute('disabled', 'disabled');
+			}
+			else if (k.startsWith('on') && typeof v === 'function') {
+				node.addEventListener(k.slice(2).toLowerCase(), v);
+			}
+			else {
+				node.setAttribute(k, v === true ? k : String(v));
+			}
+		}
+	}
+	if (children != null) {
+		const list = Array.isArray(children) ? children : [children];
+		for (const child of list) {
+			if (child == null || child === false) continue;
+			if (typeof child === 'string' || typeof child === 'number') {
+				node.appendChild(document.createTextNode(String(child)));
+			}
+			else {
+				node.appendChild(child);
+			}
+		}
+	}
+	return node;
+}
+
+function fetchStats() {
+	return Promise.resolve().then(() => callStats()).catch(() => null);
+}
+
+function fetchQuery(params) {
+	const p = params || {};
+	return Promise.resolve().then(() => callQuery(
+		p.page || 1,
+		model.PAGE_SIZE,
+		p.search || '',
+		p.status || 'all',
+		p.device || '',
+		p.tag || '',
+		p.domain || '',
+		p.allowlist || 'all'
+	)).catch(() => null);
+}
+
+function fetchInitial() {
+	return Promise.all([
+		warmCss(),
+		fetchQuery({ page: 1, status: 'all', allowlist: 'all' }),
+		Promise.resolve().then(() => callTags()).catch(() => ({ devices: [] }))
+	]).then(([, queryData, tagData]) => ({
+		queryData: queryData || null,
+		tagData: tagData || { devices: [] }
+	}));
+}
+
+function createController(initial, opts) {
+	opts = opts || {};
+	const usePoll = opts.usePoll !== false;
+
+	const state = {
+		filters: {
+			page: 1,
+			search: '',
+			status: 'all',
+			device: '',
+			tag: '',
+			domain: '',
+			allowlist: 'all'
+		},
+		topTab: 'queries',
+		allowlistOpen: false,
+		autoRefresh: true,
+		modalOpen: false,
+		loading: false,
+		data: (initial && initial.queryData) || null,
+		savedTags: (initial && initial.tagData && Array.isArray(initial.tagData.devices)) ? initial.tagData.devices : [],
+		error: null,
+		destroyed: false,
+		wasConnected: false,
+		reqSeq: 0,
+		searchTimer: null
+	};
+
+	const root = el('div', { class: 'abfd-root' });
+	// Keep stylesheet scoped inside #view root rather than mutating <head>.
+	const styleLink = el('link', { rel: 'stylesheet', href: cssUrl() });
+	root.appendChild(styleLink);
+
+	// Header
+	const livePill = el('span', { class: 'abfd-meta-pill is-live' });
+	const liveDot = el('span', { class: 'abfd-meta-dot' });
+	const liveText = el('span', { text: 'Live' });
+	livePill.appendChild(liveDot);
+	livePill.appendChild(liveText);
+
+	const ramPill = el('span', { class: 'abfd-meta-pill', text: 'RAM log' });
+	const updatedEl = el('span', { class: 'abfd-updated' });
+
+	const autoBtn = el('button', {
+		type: 'button',
+		class: 'cbi-button',
+		text: 'Pause',
+		onClick: () => {
+			state.autoRefresh = !state.autoRefresh;
+			renderHeader();
+		}
+	});
+
+	const refreshBtn = el('button', {
+		type: 'button',
+		class: 'cbi-button',
+		text: 'Refresh',
+		onClick: () => reload({ keepPage: true })
+	});
+
+	const tagsBtn = el('button', {
+		type: 'button',
+		class: 'cbi-button cbi-button-action',
+		text: 'Manage Tags',
+		onClick: () => openModal()
+	});
+
+	const header = el('div', { class: 'abfd-header' }, [
+		el('div', { class: 'abfd-title-group' }, [
+			el('h2', { text: 'Adblock Fast Dashboard' }),
+			livePill,
+			ramPill
+		]),
+		el('div', { class: 'abfd-controls' }, [
+			updatedEl,
+			autoBtn,
+			refreshBtn,
+			tagsBtn
+		])
+	]);
+
+	// Status Banner
+	const bannerEl = el('div', { class: 'abfd-banner hidden' });
+
+	// KPI Cards
+	const kpiTotal = makeKpiCard('total', 'Total Queries', 'All logged queries', () => setStatus('all'));
+	const kpiAllowed = makeKpiCard('allowed', 'Allowed', '0.0% of total', () => setStatus(state.filters.status === 'allowed' ? 'all' : 'allowed'));
+	const kpiBlocked = makeKpiCard('blocked', 'Blocked', '0.0% of total', () => setStatus(state.filters.status === 'blocked' ? 'all' : 'blocked'));
+	const kpiRewritten = makeKpiCard('rewritten', 'Rewritten', '0.0% of total', () => setStatus(state.filters.status === 'rewritten' ? 'all' : 'rewritten'));
+
+	const kpiGrid = el('div', { class: 'abfd-kpi-grid' }, [
+		kpiTotal.el,
+		kpiAllowed.el,
+		kpiBlocked.el,
+		kpiRewritten.el
+	]);
+
+	// Insights Grid (Top Queries & Top Devices)
+	const topTabAll = el('button', { type: 'button', class: 'abfd-tab-btn is-active', text: 'All', onClick: () => setTopTab('queries') });
+	const topTabBlocked = el('button', { type: 'button', class: 'abfd-tab-btn', text: 'Blocked', onClick: () => setTopTab('blocked') });
+	const topTabRewritten = el('button', { type: 'button', class: 'abfd-tab-btn', text: 'Rewritten', onClick: () => setTopTab('rewritten') });
+	const topListEl = el('div', { class: 'abfd-rank-list' });
+	const clientsListEl = el('div', { class: 'abfd-rank-list' });
+
+	const insightsGrid = el('div', { class: 'abfd-insights-grid' }, [
+		el('div', { class: 'cbi-section-node abfd-card' }, [
+			el('div', { class: 'abfd-section-head' }, [
+				el('h3', { text: 'Top Queries' }),
+				el('div', { class: 'abfd-tab-group' }, [topTabAll, topTabBlocked, topTabRewritten])
+			]),
+			topListEl
+		]),
+		el('div', { class: 'cbi-section-node abfd-card' }, [
+			el('div', { class: 'abfd-section-head' }, [
+				el('h3', { text: 'Top Devices' })
+			]),
+			clientsListEl
+		])
+	]);
+
+	// Device Tags & Read-Only Allow List card
+	const tagStripEl = el('div', { class: 'abfd-chip-strip' });
+	const allowToggleBtn = el('button', {
+		type: 'button',
+		class: 'cbi-button',
+		text: 'Allow List (0)',
+		onClick: () => {
+			state.allowlistOpen = !state.allowlistOpen;
+			renderAllowlist();
+		}
+	});
+	const allowOnlyBtn = el('button', {
+		type: 'button',
+		class: 'abfd-chip is-allowlisted',
+		text: 'Allow-listed only',
+		onClick: () => {
+			state.filters.allowlist = state.filters.allowlist === 'only' ? 'all' : 'only';
+			state.filters.page = 1;
+			renderFilterControls();
+			reload();
+		}
+	});
+	const allowBodyEl = el('div', { class: 'abfd-allowlist-body hidden' });
+
+	const filterCard = el('div', { class: 'cbi-section-node abfd-card' }, [
+		el('div', { class: 'abfd-section-head' }, [
+			el('h3', { text: 'Device Tags & Allow List' }),
+			el('div', { class: 'abfd-chip-strip' }, [
+				allowOnlyBtn,
+				allowToggleBtn
+			])
+		]),
+		tagStripEl,
+		allowBodyEl
+	]);
+
+	// Query Log Table Card
+	const searchInput = el('input', {
+		type: 'text',
+		class: 'cbi-input-text abfd-search-input',
+		placeholder: 'Search device, tag, IP, domain, response, status (e.g. tag:iot status:blocked)...',
+		'aria-label': 'Search DNS queries'
+	});
+	const searchClearBtn = el('button', {
+		type: 'button',
+		class: 'abfd-search-clear hidden',
+		title: 'Clear search',
+		'aria-label': 'Clear search',
+		text: '×',
+		onClick: () => {
+			searchInput.value = '';
+			applySearch('');
+		}
+	});
+
+	searchInput.addEventListener('input', () => {
+		const val = searchInput.value || '';
+		searchClearBtn.classList.toggle('hidden', !val);
+		if (state.searchTimer) clearTimeout(state.searchTimer);
+		state.searchTimer = setTimeout(() => {
+			state.searchTimer = null;
+			applySearch(val);
+		}, SEARCH_DEBOUNCE_MS);
+	});
+
+	const chipAll = makeStatusChip('All', 'all');
+	const chipAllowed = makeStatusChip('Allowed', 'allowed', 'is-allowed');
+	const chipBlocked = makeStatusChip('Blocked', 'blocked', 'is-blocked');
+	const chipRewritten = makeStatusChip('Rewritten', 'rewritten', 'is-rewritten');
+	const chipAllowlisted = el('button', {
+		type: 'button',
+		class: 'abfd-chip is-allowlisted',
+		text: 'Allow-listed',
+		onClick: () => {
+			state.filters.allowlist = state.filters.allowlist === 'only' ? 'all' : 'only';
+			state.filters.page = 1;
+			renderFilterControls();
+			reload();
+		}
+	});
+
+	const activeFiltersEl = el('div', { class: 'abfd-active-filters hidden' });
+	const tbody = el('tbody');
+	const table = el('table', { class: 'abfd-table' }, [
+		el('thead', {}, [
+			el('tr', {}, [
+				el('th', { text: 'Device' }),
+				el('th', { text: 'URL' }),
+				el('th', { text: 'Response' }),
+				el('th', { text: 'Status' })
+			])
+		]),
+		tbody
+	]);
+
+	const rangeEl = el('span', { text: 'Showing 0 queries' });
+	const firstBtn = el('button', { type: 'button', class: 'cbi-button', text: '« First', onClick: () => goPage(1) });
+	const prevBtn = el('button', { type: 'button', class: 'cbi-button', text: '‹ Prev', onClick: () => goPage(state.filters.page - 1) });
+	const pageInfoEl = el('span', { class: 'abfd-page-info', text: 'Page 1 of 1' });
+	const nextBtn = el('button', { type: 'button', class: 'cbi-button', text: 'Next ›', onClick: () => goPage(state.filters.page + 1) });
+	const lastBtn = el('button', { type: 'button', class: 'cbi-button', text: 'Last »', onClick: () => {
+		const tp = (state.data && state.data.meta && state.data.meta.total_pages) || 1;
+		goPage(tp);
+	} });
+
+	const tableCard = el('section', { class: 'cbi-section' }, [
+		el('div', { class: 'cbi-section-node abfd-card' }, [
+			el('div', { class: 'abfd-section-head' }, [
+				el('h3', { text: 'DNS Query Log' })
+			]),
+			el('div', { class: 'abfd-toolbar' }, [
+				el('div', { class: 'abfd-toolbar-row' }, [
+					el('div', { class: 'abfd-search-wrap' }, [searchInput, searchClearBtn]),
+					el('div', { class: 'abfd-chip-strip' }, [
+						chipAll, chipAllowed, chipBlocked, chipRewritten, chipAllowlisted
+					])
+				]),
+				activeFiltersEl
+			]),
+			el('div', { class: 'abfd-table-wrap' }, [table]),
+			el('div', { class: 'abfd-pagination' }, [
+				rangeEl,
+				el('div', { class: 'abfd-page-btns' }, [firstBtn, prevBtn, pageInfoEl, nextBtn, lastBtn])
+			])
+		])
+	]);
+
+	// Manage Device Tags Modal
+	const modalBackdrop = el('div', { class: 'abfd-modal-backdrop hidden' });
+	const modalDeviceSelect = el('select', { class: 'cbi-input-select' });
+	const modalMacInput = el('input', { type: 'text', class: 'cbi-input-text abfd-mono', placeholder: 'aa:bb:cc:dd:ee:ff' });
+	const modalIpInput = el('input', { type: 'text', class: 'cbi-input-text abfd-mono', placeholder: '192.168.1.50' });
+	const modalLabelInput = el('input', { type: 'text', class: 'cbi-input-text', placeholder: 'Optional friendly name (e.g. Living Room TV)' });
+	const modalTagsInput = el('input', { type: 'text', class: 'cbi-input-text', placeholder: 'Comma-separated tags (e.g. IoT, Media, Kids)' });
+	const modalErrEl = el('div', { class: 'abfd-form-err hidden' });
+	const modalSavedList = el('div', { class: 'abfd-saved-list' });
+
+	modalDeviceSelect.addEventListener('change', () => {
+		const id = modalDeviceSelect.value;
+		if (!id) return;
+		const dev = findDevice(id);
+		if (!dev) return;
+		modalMacInput.value = dev.mac || '';
+		modalIpInput.value = dev.ip || '';
+		const saved = findSavedTag(dev.mac || dev.ip || dev.id);
+		modalLabelInput.value = saved ? (saved.label || '') : (dev.source === 'custom' ? dev.name : '');
+		modalTagsInput.value = (saved && saved.tags ? saved.tags : (dev.tags || [])).join(', ');
+		modalErrEl.classList.add('hidden');
+	});
+
+	const modalSaveBtn = el('button', {
+		type: 'button',
+		class: 'cbi-button cbi-button-apply',
+		text: 'Save Device Tags',
+		onClick: () => saveModalTags()
+	});
+
+	const modalEl = el('div', { class: 'abfd-modal' }, [
+		el('div', { class: 'abfd-modal-head' }, [
+			el('h3', { text: 'Manage Device Tags & Groups' }),
+			el('button', { type: 'button', class: 'cbi-button', text: 'Close', onClick: () => closeModal() })
+		]),
+		el('div', { class: 'abfd-sub', text: 'Stored separately in /etc/config/adblock-dashboard. Your adblock-fast and dhcp configs are never modified.' }),
+		el('div', { class: 'abfd-form-grid' }, [
+			el('div', { class: 'abfd-field abfd-field-full' }, [
+				el('label', { text: 'Pick discovered device' }),
+				modalDeviceSelect
+			]),
+			el('div', { class: 'abfd-field' }, [
+				el('label', { text: 'MAC address (preferred key)' }),
+				modalMacInput
+			]),
+			el('div', { class: 'abfd-field' }, [
+				el('label', { text: 'IP address (fallback key)' }),
+				modalIpInput
+			]),
+			el('div', { class: 'abfd-field abfd-field-full' }, [
+				el('label', { text: 'Custom display label (optional)' }),
+				modalLabelInput
+			]),
+			el('div', { class: 'abfd-field abfd-field-full' }, [
+				el('label', { text: 'Tags / groups (comma-separated, max 8)' }),
+				modalTagsInput
+			])
+		]),
+		modalErrEl,
+		el('div', { class: 'abfd-controls' }, [modalSaveBtn]),
+		el('div', { class: 'abfd-section-head' }, [el('h3', { text: 'Saved Custom Devices' })]),
+		modalSavedList
+	]);
+
+	modalBackdrop.appendChild(modalEl);
+	modalBackdrop.addEventListener('click', (ev) => {
+		if (ev && ev.target === modalBackdrop) closeModal();
+	});
+
+	root.appendChild(header);
+	root.appendChild(bannerEl);
+	root.appendChild(kpiGrid);
+	root.appendChild(insightsGrid);
+	root.appendChild(filterCard);
+	root.appendChild(tableCard);
+	root.appendChild(modalBackdrop);
+
+	function makeKpiCard(kind, title, subText, onClick) {
+		const valEl = el('div', { class: 'abfd-kpi-val', text: '0' });
+		const subEl = el('div', { class: 'abfd-kpi-sub', text: subText });
+		const card = el('button', {
+			type: 'button',
+			class: 'abfd-kpi abfd-kpi-' + kind,
+			onClick
+		}, [
+			el('div', { class: 'abfd-kpi-label' }, [
+				el('span', { class: 'abfd-kpi-dot' }),
+				el('span', { text: title })
+			]),
+			valEl,
+			subEl
+		]);
+		return { el: card, valEl, subEl };
+	}
+
+	function makeStatusChip(label, value, toneClass) {
+		return el('button', {
+			type: 'button',
+			class: 'abfd-chip' + (toneClass ? (' ' + toneClass) : ''),
+			'data-status': value,
+			text: label,
+			onClick: () => setStatus(value)
+		});
+	}
+
+	function findDevice(id) {
+		const list = (state.data && state.data.devices) || [];
+		return list.find((d) => d && (d.id === id || d.ip === id || d.mac === id)) || null;
+	}
+
+	function findSavedTag(key) {
+		const k = String(key || '').toLowerCase();
+		return state.savedTags.find((r) => r && (String(r.id || '').toLowerCase() === k || String(r.mac || '').toLowerCase() === k || String(r.ip || '').toLowerCase() === k)) || null;
+	}
+
+	function applySearch(val) {
+		const next = String(val || '');
+		if (state.filters.search === next) return;
+		state.filters.search = next;
+		state.filters.page = 1;
+		renderFilterControls();
+		reload();
+	}
+
+	function setStatus(status) {
+		state.filters.status = status || 'all';
+		state.filters.page = 1;
+		renderFilterControls();
+		reload();
+	}
+
+	function setTopTab(tab) {
+		state.topTab = tab;
+		renderInsights();
+	}
+
+	function toggleDeviceFilter(id) {
+		state.filters.device = state.filters.device === id ? '' : id;
+		state.filters.page = 1;
+		renderFilterControls();
+		reload();
+	}
+
+	function toggleTagFilter(tag) {
+		state.filters.tag = state.filters.tag === tag ? '' : tag;
+		state.filters.page = 1;
+		renderFilterControls();
+		reload();
+	}
+
+	function toggleDomainFilter(domain) {
+		state.filters.domain = state.filters.domain === domain ? '' : domain;
+		state.filters.page = 1;
+		renderFilterControls();
+		reload();
+	}
+
+	function clearFilterKind(kind) {
+		if (kind === 'status') state.filters.status = 'all';
+		else if (kind === 'allowlist') state.filters.allowlist = 'all';
+		else if (kind === 'device') state.filters.device = '';
+		else if (kind === 'tag') state.filters.tag = '';
+		else if (kind === 'domain') state.filters.domain = '';
+		else if (kind === 'search') {
+			state.filters.search = '';
+			searchInput.value = '';
+			searchClearBtn.classList.add('hidden');
+		}
+		state.filters.page = 1;
+		renderFilterControls();
+		reload();
+	}
+
+	function clearAllFilters() {
+		state.filters.status = 'all';
+		state.filters.allowlist = 'all';
+		state.filters.device = '';
+		state.filters.tag = '';
+		state.filters.domain = '';
+		state.filters.search = '';
+		state.filters.page = 1;
+		searchInput.value = '';
+		searchClearBtn.classList.add('hidden');
+		renderFilterControls();
+		reload();
+	}
+
+	function goPage(p) {
+		const tp = (state.data && state.data.meta && state.data.meta.total_pages) || 1;
+		const next = Math.max(1, Math.min(tp, p));
+		if (next === state.filters.page) return;
+		state.filters.page = next;
+		reload({ keepPage: true });
+	}
+
+	function renderHeader() {
+		const meta = (state.data && state.data.meta) || {};
+		livePill.classList.toggle('is-live', state.autoRefresh);
+		liveText.textContent = state.autoRefresh ? 'Live' : 'Paused';
+		autoBtn.textContent = state.autoRefresh ? 'Pause' : 'Resume';
+		ramPill.textContent = 'RAM log: ' + (meta.log_size || 64) + ' KiB';
+		const t = model.formatUpdatedTime(meta.updated_at);
+		updatedEl.textContent = t ? ('Updated ' + t) : '';
+	}
+
+	function renderBanner() {
+		const meta = (state.data && state.data.meta) || {};
+		const notes = [];
+
+		if (state.error) {
+			notes.push(el('div', {}, [el('strong', { text: 'RPC error: ' }), state.error]));
+		}
+		else if (!state.data) {
+			notes.push(el('div', {}, [el('strong', { text: 'Unavailable: ' }), 'Could not reach luci.adblock_dashboard RPCD backend.']));
+		}
+		else {
+			if (!meta.installed) {
+				notes.push(el('div', {}, [el('strong', { text: 'adblock-fast config not detected: ' }), 'Showing live dnsmasq RAM logs only.']));
+			}
+			else if (!meta.enabled) {
+				notes.push(el('div', {}, [el('strong', { text: 'adblock-fast is disabled. ' }), 'Query logs below reflect current dnsmasq traffic.']));
+			}
+			if (meta.dns && !String(meta.dns).startsWith('dnsmasq')) {
+				notes.push(el('div', {}, [
+					el('strong', { text: 'DNS backend: ' }),
+					meta.dns + '. This dashboard parses in-memory dnsmasq logs.'
+				]));
+			}
+			if (meta.logqueries === 'off') {
+				notes.push(el('div', {}, [
+					el('strong', { text: 'DNS query logging is disabled. ' }),
+					'Enable ',
+					el('code', { text: "dhcp.@dnsmasq[0].logqueries='1'" }),
+					' and restart dnsmasq to populate in-memory stats. For a larger RAM-only history window, increase ',
+					el('code', { text: 'system.@system[0].log_size' }),
+					' (no flash writes).'
+				]));
+			}
+			else if (meta.log_ok === false) {
+				notes.push(el('div', {}, [el('strong', { text: 'logread unavailable: ' }), 'Unable to read in-memory dnsmasq logs.']));
+			}
+			else if (meta.truncated) {
+				notes.push(el('div', {}, [
+					'Showing the newest in-memory entries (buffer limit reached; RAM log size ',
+					String(meta.log_size || 64),
+					' KiB).'
+				]));
+			}
+		}
+
+		if (notes.length) {
+			bannerEl.replaceChildren(...notes);
+			bannerEl.classList.remove('hidden');
+		}
+		else {
+			bannerEl.classList.add('hidden');
+		}
+	}
+
+	function renderKpis() {
+		const s = (state.data && state.data.summary) || { total: 0, allowed: 0, blocked: 0, rewritten: 0 };
+		kpiTotal.valEl.textContent = model.formatNumber(s.total);
+		kpiTotal.subEl.textContent = 'In-memory log window';
+		kpiAllowed.valEl.textContent = model.formatNumber(s.allowed);
+		kpiAllowed.subEl.textContent = model.formatPct(s.allowed, s.total) + ' of total';
+		kpiBlocked.valEl.textContent = model.formatNumber(s.blocked);
+		kpiBlocked.subEl.textContent = model.formatPct(s.blocked, s.total) + ' of total';
+		kpiRewritten.valEl.textContent = model.formatNumber(s.rewritten);
+		kpiRewritten.subEl.textContent = model.formatPct(s.rewritten, s.total) + ' of total';
+
+		kpiTotal.el.classList.toggle('is-active', state.filters.status === 'all');
+		kpiAllowed.el.classList.toggle('is-active', state.filters.status === 'allowed');
+		kpiBlocked.el.classList.toggle('is-active', state.filters.status === 'blocked');
+		kpiRewritten.el.classList.toggle('is-active', state.filters.status === 'rewritten');
+	}
+
+	function renderInsights() {
+		topTabAll.classList.toggle('is-active', state.topTab === 'queries');
+		topTabBlocked.classList.toggle('is-active', state.topTab === 'blocked');
+		topTabRewritten.classList.toggle('is-active', state.topTab === 'rewritten');
+
+		const top = (state.data && state.data.top) || {};
+		const list = top[state.topTab] || [];
+		if (!list.length) {
+			topListEl.replaceChildren(el('div', { class: 'abfd-empty', text: 'No matching queries in RAM buffer.' }));
+		}
+		else {
+			const max = Math.max(1, list[0].count || 1);
+			const barTone = state.topTab === 'blocked' ? 'is-blocked' : (state.topTab === 'rewritten' ? 'is-rewritten' : 'is-allowed');
+			topListEl.replaceChildren(...list.map((item) => {
+				const pct = Math.max(4, Math.round((item.count * 100) / max));
+				return el('button', {
+					type: 'button',
+					class: 'abfd-rank-row',
+					title: 'Filter by ' + item.domain,
+					onClick: () => toggleDomainFilter(item.domain)
+				}, [
+					el('span', { class: 'abfd-rank-bar ' + barTone, style: 'width:' + pct + '%' }),
+					el('span', { class: 'abfd-rank-main' }, [
+						el('span', { class: 'abfd-rank-label abfd-mono', text: item.domain }),
+						item.allowlisted ? el('span', { class: 'abfd-allow-badge', text: 'allow-listed' }) : null
+					]),
+					el('span', { class: 'abfd-rank-count', text: model.formatNumber(item.count) })
+				]);
+			}));
+		}
+
+		const clients = top.clients || [];
+		if (!clients.length) {
+			clientsListEl.replaceChildren(el('div', { class: 'abfd-empty', text: 'No devices seen yet.' }));
+		}
+		else {
+			const maxC = Math.max(1, clients[0].total || 1);
+			clientsListEl.replaceChildren(...clients.map((cli) => {
+				const pct = Math.max(4, Math.round((cli.total * 100) / maxC));
+				const cIdx = model.hashColorIndex(cli.id, COLOR_SLOTS);
+				const tagPills = (cli.tags || []).slice(0, 2).map((t) => el('span', { class: 'abfd-user-tag', text: t }));
+				return el('button', {
+					type: 'button',
+					class: 'abfd-rank-row',
+					title: model.describeSource(cli.source) + ' · ' + (cli.ip || cli.id) + ' · ' + cli.blocked + ' blocked',
+					onClick: () => toggleDeviceFilter(cli.id)
+				}, [
+					el('span', { class: 'abfd-rank-bar', style: 'width:' + pct + '%' }),
+					el('span', { class: 'abfd-rank-main' }, [
+						el('span', { class: 'abfd-device-btn abfd-c' + cIdx, text: cli.name }),
+						...tagPills
+					]),
+					el('span', { class: 'abfd-rank-count', text: model.formatNumber(cli.total) + (cli.blocked ? (' (' + cli.blocked + ' blk)') : '') })
+				]);
+			}));
+		}
+	}
+
+	function renderAllowlist() {
+		const allowlist = (state.data && state.data.allowlist) || [];
+		const allowCount = allowlist.length;
+		const matchedCount = (state.data && state.data.summary && state.data.summary.allowlisted) || 0;
+		allowToggleBtn.textContent = (state.allowlistOpen ? 'Hide ' : '') + 'Allow List (' + allowCount + ')';
+		allowOnlyBtn.textContent = 'Allow-listed (' + matchedCount + ')';
+		allowOnlyBtn.classList.toggle('is-active', state.filters.allowlist === 'only');
+
+		allowBodyEl.classList.toggle('hidden', !state.allowlistOpen);
+		if (!allowlist.length) {
+			allowBodyEl.replaceChildren(el('span', { class: 'abfd-sub', text: 'No allowed_domain entries configured in adblock-fast (read-only).' }));
+		}
+		else {
+			allowBodyEl.replaceChildren(...allowlist.map((d) => el('button', {
+				type: 'button',
+				class: 'abfd-chip is-allowlisted abfd-mono' + (state.filters.domain === d ? ' is-active' : ''),
+				text: d,
+				title: 'Filter queries matching ' + d,
+				onClick: () => toggleDomainFilter(d)
+			})));
+		}
+
+		// Device tag strip (custom UCI tags + active devices)
+		const tags = (state.data && state.data.tags) || [];
+		const devices = (state.data && state.data.devices) || [];
+		const items = [];
+
+		if (tags.length) {
+			items.push(el('span', { class: 'abfd-strip-label', text: 'Tags:' }));
+			for (const t of tags) {
+				items.push(el('button', {
+					type: 'button',
+					class: 'abfd-chip' + (state.filters.tag.toLowerCase() === t.tag.toLowerCase() ? ' is-active' : ''),
+					onClick: () => toggleTagFilter(t.tag)
+				}, [
+					el('span', { text: t.tag }),
+					el('span', { class: 'abfd-chip-count', text: String(t.count || 0) })
+				]));
+			}
+		}
+
+		const activeDevs = devices.filter((d) => d && d.total > 0).slice(0, 12);
+		if (activeDevs.length) {
+			items.push(el('span', { class: 'abfd-strip-label', text: 'Devices:' }));
+			for (const d of activeDevs) {
+				items.push(el('button', {
+					type: 'button',
+					class: 'abfd-chip' + (state.filters.device === d.id ? ' is-active' : ''),
+					title: model.describeSource(d.source) + (d.ip ? (' · ' + d.ip) : ''),
+					onClick: () => toggleDeviceFilter(d.id)
+				}, [
+					el('span', { text: d.name }),
+					el('span', { class: 'abfd-chip-count', text: String(d.total || 0) })
+				]));
+			}
+		}
+
+		if (!items.length) {
+			items.push(el('span', { class: 'abfd-sub', text: 'Devices and custom tags will appear once queries or tag overrides exist.' }));
+		}
+		tagStripEl.replaceChildren(...items);
+	}
+
+	function renderFilterControls() {
+		chipAll.classList.toggle('is-active', state.filters.status === 'all');
+		chipAllowed.classList.toggle('is-active', state.filters.status === 'allowed');
+		chipBlocked.classList.toggle('is-active', state.filters.status === 'blocked');
+		chipRewritten.classList.toggle('is-active', state.filters.status === 'rewritten');
+		chipAllowlisted.classList.toggle('is-active', state.filters.allowlist === 'only');
+
+		const chips = model.buildActiveFilterChips(state.filters, state.data && state.data.devices);
+		if (!chips.length) {
+			activeFiltersEl.classList.add('hidden');
+			activeFiltersEl.replaceChildren();
+		}
+		else {
+			activeFiltersEl.classList.remove('hidden');
+			const nodes = chips.map((c) => el('button', {
+				type: 'button',
+				class: 'abfd-filter-pill',
+				text: c.label + ' ×',
+				title: 'Remove filter',
+				onClick: () => clearFilterKind(c.kind)
+			}));
+			nodes.push(el('button', {
+				type: 'button',
+				class: 'abfd-chip',
+				text: 'Clear all',
+				onClick: () => clearAllFilters()
+			}));
+			activeFiltersEl.replaceChildren(...nodes);
+		}
+	}
+
+	function renderTable() {
+		const rows = (state.data && state.data.rows) || [];
+		const meta = (state.data && state.data.meta) || { total_filtered: 0, page: 1, page_size: model.PAGE_SIZE, total_pages: 1 };
+
+		if (!rows.length) {
+			const msg = meta.logqueries === 'off'
+				? 'DNS query logging is currently disabled.'
+				: 'No DNS queries match the current search or filters.';
+			tbody.replaceChildren(el('tr', {}, [
+				el('td', { colspan: '4', class: 'abfd-empty', text: msg })
+			]));
+		}
+		else {
+			tbody.replaceChildren(...rows.map((row) => {
+				const cIdx = model.hashColorIndex(row.device_id || row.ip, COLOR_SLOTS);
+				const tooltipParts = [model.describeSource(row.source)];
+				if (row.auto_name && row.auto_name !== row.device) tooltipParts.push('Auto: ' + row.auto_name);
+				if (row.ip) tooltipParts.push(row.ip);
+				if (row.mac) tooltipParts.push(row.mac.toUpperCase());
+
+				const devTop = [
+					el('button', {
+						type: 'button',
+						class: 'abfd-device-btn abfd-c' + cIdx,
+						text: row.device || row.ip,
+						title: tooltipParts.join(' · '),
+						onClick: () => toggleDeviceFilter(row.device_id || row.ip)
+					})
+				];
+				for (const t of (row.tags || [])) {
+					devTop.push(el('button', {
+						type: 'button',
+						class: 'abfd-user-tag',
+						text: t,
+						title: 'Filter by tag ' + t,
+						onClick: () => toggleTagFilter(t)
+					}));
+				}
+
+				const showIpSub = (row.ip && row.ip !== row.device);
+				const devSubParts = [];
+				if (showIpSub) devSubParts.push(el('span', { class: 'abfd-mono', text: row.ip }));
+				devSubParts.push(el('span', { text: model.describeSource(row.source) }));
+
+				const statusCls = row.status === 'blocked' ? 'is-blocked' : (row.status === 'rewritten' ? 'is-rewritten' : 'is-allowed');
+
+				return el('tr', {}, [
+					el('td', {}, [
+						el('div', { class: 'abfd-device-cell' }, [
+							el('div', { class: 'abfd-device-top' }, devTop),
+							el('div', { class: 'abfd-sub' }, devSubParts)
+						])
+					]),
+					el('td', {}, [
+						el('div', {}, [
+							el('button', {
+								type: 'button',
+								class: 'abfd-domain-btn',
+								text: row.domain || '-',
+								title: 'Filter by ' + (row.domain || ''),
+								onClick: () => row.domain && toggleDomainFilter(row.domain)
+							}),
+							row.allowlisted ? el('span', { class: 'abfd-allow-badge', text: 'allow-listed' }) : null
+						]),
+						el('div', { class: 'abfd-sub' }, [
+							row.qtype ? el('span', { class: 'abfd-qtype', text: row.qtype }) : null,
+							row.ts ? el('span', { text: row.ts }) : null
+						])
+					]),
+					el('td', {}, [
+						el('div', { class: 'abfd-resp-val', text: row.response || '-' }),
+						row.origin ? el('div', { class: 'abfd-sub', text: row.origin }) : null
+					]),
+					el('td', {}, [
+						el('span', {
+							class: 'abfd-status-pill ' + statusCls,
+							text: model.statusLabel(row.status)
+						})
+					])
+				]);
+			}));
+		}
+
+		const total = meta.total_filtered || 0;
+		const page = meta.page || 1;
+		const pageSize = meta.page_size || model.PAGE_SIZE;
+		const totalPages = meta.total_pages || 1;
+		const start = total ? ((page - 1) * pageSize + 1) : 0;
+		const end = Math.min(total, page * pageSize);
+
+		rangeEl.textContent = total
+			? ('Showing ' + model.formatNumber(start) + '–' + model.formatNumber(end) + ' of ' + model.formatNumber(total) + ' queries')
+			: 'Showing 0 queries';
+		pageInfoEl.textContent = 'Page ' + page + ' of ' + totalPages;
+		firstBtn.disabled = page <= 1;
+		prevBtn.disabled = page <= 1;
+		nextBtn.disabled = page >= totalPages;
+		lastBtn.disabled = page >= totalPages;
+	}
+
+	function renderModal() {
+		modalBackdrop.classList.toggle('hidden', !state.modalOpen);
+		if (!state.modalOpen) return;
+
+		const devs = (state.data && state.data.devices) || [];
+		const options = [el('option', { value: '', text: '— Select a device or type MAC/IP below —' })];
+		for (const d of devs) {
+			const detail = [d.name];
+			if (d.ip && d.ip !== d.name) detail.push(d.ip);
+			if (d.mac) detail.push(d.mac);
+			options.push(el('option', { value: d.id, text: detail.join(' · ') }));
+		}
+		modalDeviceSelect.replaceChildren(...options);
+
+		if (!state.savedTags.length) {
+			modalSavedList.replaceChildren(el('div', { class: 'abfd-empty', text: 'No custom device tags saved yet.' }));
+		}
+		else {
+			modalSavedList.replaceChildren(...state.savedTags.map((rec) => el('div', { class: 'abfd-saved-item' }, [
+				el('div', {}, [
+					el('div', { class: 'abfd-device-top' }, [
+						el('strong', { text: rec.label || rec.id }),
+						...(rec.tags || []).map((t) => el('span', { class: 'abfd-user-tag', text: t }))
+					]),
+					el('div', { class: 'abfd-sub abfd-mono', text: [rec.mac, rec.ip].filter(Boolean).join(' · ') })
+				]),
+				el('div', { class: 'abfd-saved-actions' }, [
+					el('button', {
+						type: 'button',
+						class: 'cbi-button',
+						text: 'Edit',
+						onClick: () => {
+							modalMacInput.value = rec.mac || '';
+							modalIpInput.value = rec.ip || '';
+							modalLabelInput.value = rec.label || '';
+							modalTagsInput.value = (rec.tags || []).join(', ');
+							modalErrEl.classList.add('hidden');
+						}
+					}),
+					el('button', {
+						type: 'button',
+						class: 'cbi-button cbi-button-remove',
+						text: 'Delete',
+						onClick: () => deleteModalTags(rec.id)
+					})
+				])
+			])));
+		}
+	}
+
+	function openModal() {
+		state.modalOpen = true;
+		modalErrEl.classList.add('hidden');
+		renderModal();
+		Promise.resolve().then(() => callTags()).then((res) => {
+			if (res && Array.isArray(res.devices)) {
+				state.savedTags = res.devices;
+				renderModal();
+			}
+		}).catch(() => null);
+	}
+
+	function closeModal() {
+		state.modalOpen = false;
+		modalBackdrop.classList.add('hidden');
+	}
+
+	function showModalError(msg) {
+		modalErrEl.textContent = msg;
+		modalErrEl.classList.remove('hidden');
+	}
+
+	function saveModalTags() {
+		const mac = model.normMac(modalMacInput.value || '');
+		const ip = String(modalIpInput.value || '').trim();
+		const key = mac || ip;
+		if (!key) {
+			showModalError('Enter a valid MAC address or IP address.');
+			return;
+		}
+		if (modalMacInput.value.trim() && !mac) {
+			showModalError('Invalid MAC address format.');
+			return;
+		}
+		if (ip && !model.isValidIp(ip)) {
+			showModalError('Invalid IP address format.');
+			return;
+		}
+		const label = String(modalLabelInput.value || '').trim();
+		if (label.length > 48) {
+			showModalError('Custom label must be 48 characters or fewer.');
+			return;
+		}
+		const parsed = model.parseTagInput(modalTagsInput.value || '');
+		if (parsed.invalid.length) {
+			showModalError('Invalid tag(s): ' + parsed.invalid.join(', '));
+			return;
+		}
+
+		modalSaveBtn.disabled = true;
+		Promise.resolve().then(() => callSetDeviceTags(key, mac, ip, label, parsed.tags)).then((res) => {
+			modalSaveBtn.disabled = false;
+			if (!res || !res.ok) {
+				showModalError((res && res.error) || 'Failed to save custom tags.');
+				return;
+			}
+			modalErrEl.classList.add('hidden');
+			return Promise.resolve().then(() => callTags()).then((tagRes) => {
+				if (tagRes && Array.isArray(tagRes.devices)) state.savedTags = tagRes.devices;
+				renderModal();
+				return reload({ keepPage: true });
+			});
+		}).catch(() => {
+			modalSaveBtn.disabled = false;
+			showModalError('RPCD call failed while saving device tags.');
+		});
+	}
+
+	function deleteModalTags(key) {
+		Promise.resolve().then(() => callDeleteDeviceTags(key)).then((res) => {
+			if (!res || !res.ok) {
+				showModalError((res && res.error) || 'Failed to delete device tags.');
+				return;
+			}
+			return Promise.resolve().then(() => callTags()).then((tagRes) => {
+				if (tagRes && Array.isArray(tagRes.devices)) state.savedTags = tagRes.devices;
+				renderModal();
+				return reload({ keepPage: true });
+			});
+		}).catch(() => {
+			showModalError('RPCD call failed while deleting device tags.');
+		});
+	}
+
+	function renderAll() {
+		renderHeader();
+		renderBanner();
+		renderKpis();
+		renderInsights();
+		renderAllowlist();
+		renderFilterControls();
+		renderTable();
+		if (state.modalOpen) renderModal();
+	}
+
+	function reload(reloadOpts) {
+		if (state.destroyed) return Promise.resolve();
+		const seq = ++state.reqSeq;
+		if (!(reloadOpts && reloadOpts.keepPage) && state.filters.page < 1) {
+			state.filters.page = 1;
+		}
+		state.loading = true;
+		return fetchQuery(state.filters).then((res) => {
+			if (state.destroyed || seq !== state.reqSeq) return;
+			state.loading = false;
+			if (res) {
+				state.data = res;
+				state.error = null;
+				if (res.meta && res.meta.page) state.filters.page = res.meta.page;
+			}
+			else {
+				state.error = 'Request returned no data.';
+			}
+			renderAll();
+		});
+	}
+
+	function destroy() {
+		if (state.destroyed) return;
+		state.destroyed = true;
+		if (state.searchTimer) {
+			clearTimeout(state.searchTimer);
+			state.searchTimer = null;
+		}
+		if (pollFn && typeof poll !== 'undefined' && poll.remove) {
+			poll.remove(pollFn);
+		}
+	}
+
+	let pollFn = null;
+	if (usePoll && typeof poll !== 'undefined' && poll.add) {
+		pollFn = function() {
+			if (state.destroyed) {
+				poll.remove(pollFn);
+				return Promise.resolve();
+			}
+			if (root.isConnected) {
+				state.wasConnected = true;
+			}
+			else if (state.wasConnected) {
+				destroy();
+				return Promise.resolve();
+			}
+			if (!state.autoRefresh || state.modalOpen || (typeof document !== 'undefined' && document.hidden)) {
+				return Promise.resolve();
+			}
+			return reload({ keepPage: true });
+		};
+		poll.add(pollFn, POLL_INTERVAL_S);
+	}
+
+	renderAll();
+
+	return {
+		root,
+		reload,
+		destroy,
+		isDestroyed: () => state.destroyed,
+		getState: () => state
+	};
+}
+
+return baseclass.extend({
+	fetchInitial,
+	fetchQuery,
+	fetchStats,
+	createController,
+	cssUrl,
+	warmCss,
+	el
+});

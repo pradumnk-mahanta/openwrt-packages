@@ -4,7 +4,6 @@ set -euo pipefail
 config=$1
 apk=$(realpath "$2")
 output=$(realpath "$3")
-release=$(jq -er '.openwrt' "$config")
 architectures=$(jq -er '.architectures[]' "$config")
 : "${APK_SIGNING_KEY:?Set APK_SIGNING_KEY to the private PEM key for this feed}"
 
@@ -20,7 +19,7 @@ openssl pkey -in "$private_key" -passin pass: -pubout -out "$public_key"
 
 while IFS= read -r arch; do
   (
-    cd "$output/$release/$arch"
+    cd "$output/$arch"
     "$apk" mkndx --allow-untrusted --sign-key "$private_key" --output packages.adb ./*.apk
     "$apk" verify --keys-dir "$output/keys" packages.adb
   )

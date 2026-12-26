@@ -1,0 +1,606 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const ROOT = path.resolve(__dirname, '..');
+const PKG = path.join(ROOT, 'packages', 'luci-app-adblock-dashboard');
+const RES = path.join(PKG, 'www', 'luci-static', 'resources');
+
+function createMockDom() {
+	class MockClassList {
+		constructor(el) {
+			this._el = el;
+			this._set = new Set();
+		}
+		_sync(val) {
+			this._set = new Set(String(val || '').trim().split(/\s+/).filter(Boolean));
+		}
+		add(...tokens) {
+			tokens.forEach((t) => t && this._set.add(t));
+			this._el._className = Array.from(this._set).join(' ');
+		}
+		remove(...tokens) {
+			tokens.forEach((t) => this._set.delete(t));
+			this._el._className = Array.from(this._set).join(' ');
+		}
+		toggle(token, force) {
+			if (force === undefined) force = !this._set.has(token);
+			if (force) this._set.add(token);
+			else this._set.delete(token);
+			this._el._className = Array.from(this._set).join(' ');
+			return force;
+		}
+		contains(token) {
+			return this._set.has(token);
+		}
+	}
+
+	class MockElement {
+		constructor(tag) {
+			this.tagName = String(tag || 'div').toUpperCase();
+			this.attributes = Object.create(null);
+			this.children = [];
+			this.parentNode = null;
+			this._className = '';
+			this.classList = new MockClassList(this);
+			this._text = '';
+			this.value = '';
+			this.disabled = false;
+			this._isConnected = false;
+			this._listeners = Object.create(null);
+		}
+		get className() { return this._className; }
+		set className(v) {
+			this._className = String(v || '');
+			this.classList._sync(this._className);
+		}
+		get isConnected() {
+			if (this._isConnected) return true;
+			let cur = this.parentNode;
+			while (cur) {
+				if (cur._isConnected) return true;
+				cur = cur.parentNode;
+			}
+			return false;
+		}
+		set isConnected(v) { this._isConnected = !!v; }
+		get textContent() {
+			if (this.children.length === 0) return this._text;
+			return this.children.map((c) => c.textContent || '').join('');
+		}
+		set textContent(v) {
+			this.children = [];
+			this._text = v == null ? '' : String(v);
+		}
+		setAttribute(k, v) {
+			const val = String(v);
+			this.attributes[k] = val;
+			if (k === 'class') this.className = val;
+		}
+		getAttribute(k) {
+			if (k === 'class') return this.className;
+			return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null;
+		}
+		appendChild(child) {
+			if (!child) return child;
+			if (child.parentNode && child.parentNode !== this) child.parentNode.removeChild(child);
+			child.parentNode = this;
+			this.children.push(child);
+			return child;
+		}
+		removeChild(child) {
+			const idx = this.children.indexOf(child);
+			if (idx >= 0) {
+				this.children.splice(idx, 1);
+				child.parentNode = null;
+			}
+			return child;
+		}
+		replaceChildren(...nodes) {
+			this.children.forEach((c) => { c.parentNode = null; });
+			this.children = [];
+			nodes.forEach((n) => this.appendChild(n));
+		}
+		addEventListener(type, fn) {
+			if (!this._listeners[type]) this._listeners[type] = [];
+			this._listeners[type].push(fn);
+		}
+		dispatchEvent(ev) {
+			ev = ev || {};
+			if (!ev.type) return;
+			(this._listeners[ev.type] || []).slice().forEach((fn) => fn(ev));
+		}
+		click() {
+			this.dispatchEvent({ type: 'click', target: this });
+		}
+		querySelector(selector) {
+			return this.querySelectorAll(selector)[0] || null;
+		}
+		querySelectorAll(selector) {
+			const out = [];
+			const matchOne = (el, sel) => {
+				if (sel.startsWith('.')) return el.classList.contains(sel.slice(1));
+				if (sel.startsWith('#')) return el.attributes.id === sel.slice(1);
+				return el.tagName.toLowerCase() === sel.toLowerCase();
+			};
+			const parts = selector.split(',').map((s) => s.trim()).filter(Boolean);
+			const visit = (node) => {
+				for (const ch of node.children || []) {
+					if (ch.tagName && parts.some((p) => matchOne(ch, p))) out.push(ch);
+					visit(ch);
+				}
+			};
+			visit(this);
+			return out;
+		}
+	}
+
+	const docEl = new MockElement('html');
+	docEl._isConnected = true;
+	const head = new MockElement('head');
+	const body = new MockElement('body');
+	const maincontent = new MockElement('div');
+	maincontent.setAttribute('id', 'maincontent');
+	docEl.appendChild(head);
+	docEl.appendChild(body);
+	body.appendChild(maincontent);
+
+	const document = {
+		hidden: false,
+		documentElement: docEl,
+		head,
+		body,
+		createElement: (tag) => new MockElement(tag),
+		createTextNode: (text) => ({ nodeType: 3, textContent: String(text || ''), parentNode: null })
+	};
+
+	const window = {
+		fetchCalls: [],
+		fetch: (url) => {
+			window.fetchCalls.push(url);
+			return Promise.resolve({ ok: true });
+		}
+	};
+
+	return { document, window, head, body, maincontent };
+}
+
+function loadLuciModule(filePath, env, extra = {}) {
+	const code = fs.readFileSync(filePath, 'utf8');
+	const requires = Object.assign({
+		baseclass: { extend: (obj) => obj }
+	}, extra.requires || {});
+
+	const wrapped = code
+		.replace(/^'require\s+([^']+?)\s+as\s+([A-Za-z0-9_$]+)';/gm, (_, mod, alias) => `const ${alias} = __require(${JSON.stringify(mod)});`)
+		.replace(/^'require\s+([^']+)';/gm, (_, mod) => {
+			const base = mod.split('.').pop();
+			return `const ${base} = __require(${JSON.stringify(mod)});`;
+		});
+
+	const sandbox = {
+		window: env.window,
+		document: env.document,
+		L: extra.L || {
+			env: { resource: '/luci-static/resources', resource_version: 'test1' },
+			resource: (p) => '/luci-static/resources/' + p,
+			url: (...parts) => '/cgi-bin/luci/' + parts.join('/'),
+			require: extra.LRequire || (() => Promise.reject(new Error('not found')))
+		},
+		E: (tag, attrs, children) => {
+			const el = env.document.createElement(tag);
+			if (attrs && typeof attrs === 'object') {
+				for (const [k, v] of Object.entries(attrs)) {
+					if (v == null || v === false) continue;
+					el.setAttribute(k, String(v));
+				}
+			}
+			const list = children == null ? [] : (Array.isArray(children) ? children : [children]);
+			for (const ch of list) {
+				if (ch == null || ch === false) continue;
+				if (typeof ch === 'string' || typeof ch === 'number') el.appendChild(env.document.createTextNode(String(ch)));
+				else el.appendChild(ch);
+			}
+			return el;
+		},
+		__require: (name) => {
+			if (!(name in requires)) throw new Error('Missing mock LuCI module: ' + name);
+			return requires[name];
+		},
+		setTimeout: (fn) => { fn(); return 1; },
+		clearTimeout: () => {},
+		console,
+		Math,
+		Date,
+		Set,
+		Map,
+		Array,
+		Object,
+		Number,
+		String,
+		Boolean,
+		RegExp,
+		Error,
+		JSON,
+		Promise,
+		encodeURIComponent
+	};
+
+	const fn = vm.runInNewContext('(function(){ "use strict";\n' + wrapped + '\n})', sandbox, { filename: filePath });
+	return fn();
+}
+
+test('package layout, LF line endings, metadata, ACL isolation, and security contracts', () => {
+	const menuPath = path.join(PKG, 'usr', 'share', 'luci', 'menu.d', 'luci-app-adblock-dashboard.json');
+	const aclPath = path.join(PKG, 'usr', 'share', 'rpcd', 'acl.d', 'luci-app-adblock-dashboard.json');
+	const ucodePath = path.join(PKG, 'usr', 'share', 'rpcd', 'ucode', 'luci.adblock_dashboard');
+	const keepPath = path.join(PKG, 'lib', 'upgrade', 'keep.d', 'luci-app-adblock-dashboard');
+	const postInstallPath = path.join(ROOT, 'packages', 'luci-app-adblock-dashboard.post-install');
+	const modelPath = path.join(RES, 'adblock-dashboard', 'model.js');
+	const dashPath = path.join(RES, 'adblock-dashboard', 'dashboard.js');
+	const cssPath = path.join(RES, 'adblock-dashboard', 'dashboard.css');
+	const viewPath = path.join(RES, 'view', 'services', 'adblock-dashboard.js');
+	const widgetPath = path.join(RES, 'view', 'dashboard', 'include', '35_adblock.js');
+
+	for (const f of [menuPath, aclPath, ucodePath, keepPath, postInstallPath, modelPath, dashPath, cssPath, viewPath, widgetPath]) {
+		const buf = fs.readFileSync(f);
+		assert.equal(buf.includes(13), false, `${path.basename(f)} must use LF line endings`);
+	}
+
+	const menu = JSON.parse(fs.readFileSync(menuPath, 'utf8'));
+	assert.ok(menu['admin/services/adblock-dashboard'], 'registers admin/services/adblock-dashboard under Services');
+	assert.equal(menu['admin/services/adblock-dashboard'].title, 'Adblock Fast Dashboard');
+	assert.deepEqual(menu['admin/services/adblock-dashboard'].action, { type: 'view', path: 'services/adblock-dashboard' });
+	assert.equal(menu['admin/services/adblock-fast'], undefined, 'does not overwrite luci-app-adblock-fast');
+
+	const acl = JSON.parse(fs.readFileSync(aclPath, 'utf8'));
+	const entry = acl['luci-app-adblock-dashboard'];
+	assert.ok(entry && entry.read && entry.write);
+	assert.deepEqual(entry.read.ubus['luci.adblock_dashboard'], ['status', 'stats', 'query', 'tags']);
+	assert.deepEqual(entry.read.uci, ['adblock-fast', 'dhcp', 'system', 'adblock-dashboard']);
+	assert.equal(entry.write.uci, undefined, 'no global UCI write ACL');
+	assert.equal(entry.write.file, undefined, 'no file write ACL');
+	assert.deepEqual(entry.write.ubus, { 'luci.adblock_dashboard': ['set_device_tags', 'delete_device_tags'] });
+
+	const keep = fs.readFileSync(keepPath, 'utf8').trim();
+	assert.equal(keep, '/etc/config/adblock-dashboard');
+	assert.equal(fs.existsSync(path.join(PKG, 'etc', 'config', 'adblock-dashboard')), false, 'must not ship static config that overwrites user tags on upgrade');
+
+	const ucode = fs.readFileSync(ucodePath, 'utf8');
+	assert.match(ucode, /popen\(bin \+ ' -e dnsmasq', 'r'\)/, 'strictly reads in-memory logread with fixed args');
+	assert.equal(/system\s*\(|logfacility|\/var\/log/.test(ucode), false, 'must remain strictly in-memory with no shell execution');
+	assert.equal(/\\x00/.test(ucode), false, 'avoids NUL byte in POSIX regex literals');
+	assert.match(ucode, /return\s*\{\s*'luci\.adblock_dashboard'\s*:\s*methods\s*\}/);
+	assert.match(ucode, /TAG_CONFIG\s*=\s*'adblock-dashboard'/);
+	assert.equal(/allowlist_add|allowlist_remove/.test(ucode), false, 'adblock-fast allow list remains strictly read-only');
+	assert.match(ucode, /is_local_host\(domain, ctx\)[\s\S]*ev\.status = 'allowed'/, 'local/.lan hostnames count as allowed');
+	assert.match(ucode, /if \(dropped\.status\)|flush_ev\(shift\(pending_std\)\)/, 'flushes resolved std entries before dropping');
+
+	const feed = JSON.parse(fs.readFileSync(path.join(ROOT, 'feed.json'), 'utf8'));
+	assert.equal(feed.openwrt_series, '25.12', 'feed pins openwrt_series for upstream series-tagged assets');
+	assert.equal(feed.openwrt, undefined, 'arch-only feed omits per-release openwrt field');
+	const pkg = feed.packages.find((p) => p.name === 'luci-app-adblock-dashboard');
+	assert.ok(pkg, 'feed.json contains luci-app-adblock-dashboard');
+	assert.equal(pkg.local.arch, 'noarch');
+	assert.equal(pkg.local.revision, 1);
+	for (const dep of ['luci-base', 'rpcd-mod-ucode', 'ucode-mod-fs', 'ucode-mod-uci']) {
+		assert.match(pkg.local.depends, new RegExp(`\\b${dep}\\b`));
+	}
+
+	assert.match(fs.readFileSync(path.join(ROOT, 'scripts', 'sync-releases.py'), 'utf8'), /output \/ target_arch/);
+	assert.match(fs.readFileSync(path.join(ROOT, 'scripts', 'check-feed-sync.py'), 'utf8'), /feed_dir \/ arch/);
+	assert.match(fs.readFileSync(path.join(ROOT, 'scripts', 'update-releases.py'), 'utf8'), /openwrt_series/);
+	assert.match(fs.readFileSync(path.join(ROOT, 'scripts', 'sign-feed.sh'), 'utf8'), /cd "\$output\/\$arch"/);
+	assert.match(fs.readFileSync(path.join(ROOT, '.github', 'workflows', 'update-feed.yml'), 'utf8'), /"feed\/\$arch\/"/);
+
+	const readme = fs.readFileSync(path.join(ROOT, 'README.md'), 'utf8');
+	assert.match(readme, /`luci-app-adblock-dashboard`/);
+
+	const css = fs.readFileSync(cssPath, 'utf8');
+	assert.match(css, /\.abfd-root\s*\{[\s\S]*--background-color-high[\s\S]*--success-color-high[\s\S]*--error-color-high/);
+	assert.match(css, /\.abfd-status-pill\.is-allowed/);
+	assert.match(css, /\.abfd-status-pill\.is-blocked/);
+	assert.match(css, /\.abfd-status-pill\.is-rewritten/);
+});
+
+test('model helpers validate tags, IPs, MACs, allow-list matching, and filter chips', () => {
+	const env = createMockDom();
+	const model = loadLuciModule(path.join(RES, 'adblock-dashboard', 'model.js'), env);
+
+	assert.equal(model.PAGE_SIZE, 100);
+	assert.equal(model.cleanHostname('---'), '');
+	assert.equal(model.cleanHostname('*'), '');
+	assert.equal(model.cleanHostname('Pixel-9'), 'Pixel-9');
+	assert.equal(model.normMac('AA-BB-CC-DD-EE-FF'), 'aa:bb:cc:dd:ee:ff');
+	assert.equal(model.normMac('00:00:00:00:00:00'), '');
+	assert.equal(model.isValidIp('192.168.1.25'), true);
+	assert.equal(model.isValidIp('999.1.1.1'), false);
+	assert.equal(model.isValidIp('2001:db8::5'), true);
+
+	assert.equal(model.matchesAllowlist('example.com', ['example.com']), true);
+	assert.equal(model.matchesAllowlist('sub.example.com', ['example.com']), true);
+	assert.equal(model.matchesAllowlist('badexample.com', ['example.com']), false);
+
+	const parsed = model.parseTagInput('IoT, Kids, iot, Bad$Tag, Media');
+	assert.deepEqual([...parsed.tags], ['IoT', 'Kids', 'Media']);
+	assert.deepEqual([...parsed.invalid], ['Bad$Tag']);
+
+	assert.equal(model.formatPct(25, 100), '25.0%');
+	assert.equal(model.formatPct(5, 0), '0.0%');
+	assert.equal(model.describeSource('static'), 'Static DHCP');
+
+	const chips = model.buildActiveFilterChips(
+		{ status: 'blocked', allowlist: 'only', device: 'aa:bb:cc:dd:ee:ff', tag: 'IoT', domain: 'ads.test', search: 'pixel' },
+		[{ id: 'aa:bb:cc:dd:ee:ff', name: 'Pixel-9' }]
+	);
+	assert.equal(chips.length, 6);
+	assert.equal(chips[2].label, 'Device: Pixel-9');
+});
+
+test('dashboard view renders 4 status-only columns, scoped CSS, filters, pagination, tag modal, and poll teardown', async () => {
+	const env = createMockDom();
+	const model = loadLuciModule(path.join(RES, 'adblock-dashboard', 'model.js'), env);
+	const polls = [];
+	const queryCalls = [];
+	const tagWrites = [];
+	let savedDevices = [
+		{ id: '11:22:33:44:55:66', mac: '11:22:33:44:55:66', ip: '192.168.1.20', label: 'Living TV', tags: ['IoT'] }
+	];
+
+	const sampleRows = [
+		{
+			ts: '10:52:14', device: 'Pixel-9', device_id: 'aa:bb:cc:dd:ee:01', auto_name: 'Pixel-9',
+			ip: '192.168.1.10', mac: 'aa:bb:cc:dd:ee:01', source: 'static', tags: ['Mobile'],
+			domain: 'ads.example.com', qtype: 'A', response: 'NXDOMAIN', origin: 'config', status: 'blocked', allowlisted: false
+		},
+		{
+			ts: '10:52:12', device: 'Living TV', device_id: '11:22:33:44:55:66', auto_name: 'LG-TV',
+			ip: '192.168.1.20', mac: '11:22:33:44:55:66', source: 'custom', tags: ['IoT'],
+			domain: 'forcesafesearch.google.com', qtype: 'A', response: '216.239.38.120', origin: 'config', status: 'rewritten', allowlisted: false
+		},
+		{
+			ts: '10:52:10', device: 'NAS', device_id: 'aa:bb:cc:dd:ee:03', auto_name: 'NAS',
+			ip: '192.168.1.30', mac: 'aa:bb:cc:dd:ee:03', source: 'lease', tags: [],
+			domain: 'nas.lan', qtype: 'A', response: '192.168.1.30', origin: 'local', status: 'allowed', allowlisted: true
+		}
+	];
+
+	const makeResponse = (args) => ({
+		summary: { total: 245, allowed: 180, blocked: 50, rewritten: 15, allowlisted: 12 },
+		top: {
+			queries: [{ domain: 'example.com', count: 60, allowlisted: false }],
+			blocked: [{ domain: 'ads.example.com', count: 35, allowlisted: false }],
+			rewritten: [{ domain: 'forcesafesearch.google.com', count: 15, allowlisted: false }],
+			clients: [{ id: 'aa:bb:cc:dd:ee:01', name: 'Pixel-9', ip: '192.168.1.10', source: 'static', tags: ['Mobile'], total: 100, blocked: 35 }]
+		},
+		devices: [
+			{ id: 'aa:bb:cc:dd:ee:01', name: 'Pixel-9', ip: '192.168.1.10', mac: 'aa:bb:cc:dd:ee:01', source: 'static', tags: ['Mobile'], total: 100, blocked: 35 },
+			{ id: '11:22:33:44:55:66', name: 'Living TV', ip: '192.168.1.20', mac: '11:22:33:44:55:66', source: 'custom', tags: ['IoT'], total: 80, blocked: 10 }
+		],
+		tags: [{ tag: 'IoT', count: 80, devices: 1 }, { tag: 'Mobile', count: 100, devices: 1 }],
+		allowlist: ['nas.lan', 'cdn.example.org'],
+		meta: {
+			installed: true, enabled: true, dns: 'dnsmasq.servers', logqueries: 'extra',
+			log_size: 128, log_ok: true, truncated: false, updated_at: 1700000000,
+			total_filtered: 245, page: (args && args[0]) || 1, page_size: 100, total_pages: 3
+		},
+		rows: sampleRows
+	});
+
+	const requires = {
+		rpc: {
+			declare: (spec) => (...args) => {
+				if (spec.method === 'query') {
+					queryCalls.push(args);
+					return Promise.resolve(makeResponse(args));
+				}
+				if (spec.method === 'tags') return Promise.resolve({ devices: savedDevices });
+				if (spec.method === 'set_device_tags') {
+					tagWrites.push(args);
+					savedDevices = [{ id: args[0], mac: args[1], ip: args[2], label: args[3], tags: args[4] }];
+					return Promise.resolve({ ok: true, device: savedDevices[0] });
+				}
+				if (spec.method === 'delete_device_tags') {
+					savedDevices = [];
+					return Promise.resolve({ ok: true });
+				}
+				return Promise.resolve({});
+			}
+		},
+		poll: {
+			add: (fn, interval) => polls.push({ fn, interval, active: true }),
+			remove: (fn) => polls.forEach((p) => { if (p.fn === fn) p.active = false; })
+		},
+		'adblock-dashboard.model': model
+	};
+
+	const dash = loadLuciModule(path.join(RES, 'adblock-dashboard', 'dashboard.js'), env, { requires });
+	const viewSpec = loadLuciModule(path.join(RES, 'view', 'services', 'adblock-dashboard.js'), env, {
+		requires: Object.assign({ 'adblock-dashboard.dashboard': dash, view: { extend: (o) => o } }, requires)
+	});
+
+	const initial = await viewSpec.load();
+	assert.equal(env.window.fetchCalls.length, 1);
+	assert.match(env.window.fetchCalls[0], /adblock-dashboard\/dashboard\.css/);
+
+	const root = viewSpec.render(initial);
+	assert.ok(root.classList.contains('abfd-root'));
+	assert.equal(env.head.querySelectorAll('link').length, 0, 'never injects stylesheet into <head>');
+	assert.ok(root.querySelector('link'), 'embeds scoped stylesheet inside root');
+
+	const headers = root.querySelectorAll('th').map((th) => th.textContent);
+	assert.deepEqual(headers, ['Device', 'URL', 'Response', 'Status']);
+
+	const statusPills = root.querySelectorAll('.abfd-status-pill');
+	assert.equal(statusPills.length, 3);
+	assert.ok(statusPills[0].classList.contains('is-blocked'));
+	assert.ok(statusPills[1].classList.contains('is-rewritten'));
+	assert.ok(statusPills[2].classList.contains('is-allowed'));
+
+	// Verify status column has no action buttons
+	const bodyRows = root.querySelector('tbody').querySelectorAll('tr');
+	for (const tr of bodyRows) {
+		const statusCell = tr.children[3];
+		assert.equal(statusCell.querySelectorAll('button').length, 0, 'status cell must stay status-only');
+	}
+
+	// Verify pagination range and page size 100
+	assert.match(root.querySelector('.abfd-pagination').textContent, /Showing 1–100 of 245 queries/);
+	assert.match(root.querySelector('.abfd-page-info').textContent, /Page 1 of 3/);
+	assert.equal(queryCalls[0][1], 100);
+
+	// Navigate to page 2
+	const nextBtn = root.querySelectorAll('.cbi-button').find((b) => b.textContent.includes('Next'));
+	nextBtn.click();
+	await Promise.resolve();
+	assert.equal(queryCalls[queryCalls.length - 1][0], 2);
+
+	// Search filters reset to page 1
+	const search = root.querySelector('.abfd-search-input');
+	search.value = 'tag:iot';
+	search.dispatchEvent({ type: 'input', target: search });
+	await Promise.resolve();
+	const lastSearch = queryCalls[queryCalls.length - 1];
+	assert.equal(lastSearch[0], 1);
+	assert.equal(lastSearch[2], 'tag:iot');
+
+	// Verify Manage Tags modal saves custom tags via isolated RPCD method
+	const manageBtn = root.querySelectorAll('.cbi-button').find((b) => b.textContent === 'Manage Tags');
+	manageBtn.click();
+	await Promise.resolve();
+	const macInput = root.querySelector('.abfd-modal').querySelectorAll('.cbi-input-text')[0];
+	const labelInput = root.querySelector('.abfd-modal').querySelectorAll('.cbi-input-text')[2];
+	const tagsInput = root.querySelector('.abfd-modal').querySelectorAll('.cbi-input-text')[3];
+	macInput.value = 'aa:bb:cc:dd:ee:99';
+	labelInput.value = 'Kids Tablet';
+	tagsInput.value = 'Kids, Mobile';
+	const saveBtn = root.querySelector('.abfd-modal').querySelectorAll('.cbi-button').find((b) => b.textContent === 'Save Device Tags');
+	saveBtn.click();
+	await Promise.resolve();
+	await Promise.resolve();
+	assert.equal(tagWrites.length, 1);
+	assert.equal(tagWrites[0][0], 'aa:bb:cc:dd:ee:99');
+	assert.deepEqual([...tagWrites[0][4]], ['Kids', 'Mobile']);
+
+	// Verify wasConnected poll lifecycle
+	await polls[0].fn();
+	assert.equal(polls[0].active, true, 'pre-mount tick preserves poll');
+	env.maincontent.appendChild(root);
+	await polls[0].fn();
+	assert.equal(polls[0].active, true);
+	env.maincontent.removeChild(root);
+	await polls[0].fn();
+	assert.equal(polls[0].active, false, 'detaching after mount tears down poll');
+});
+
+test('dashboard displays RAM-only guidance banner when logqueries is disabled', async () => {
+	const env = createMockDom();
+	const model = loadLuciModule(path.join(RES, 'adblock-dashboard', 'model.js'), env);
+	const requires = {
+		rpc: {
+			declare: (spec) => () => Promise.resolve(spec.method === 'tags' ? { devices: [] } : {
+				summary: { total: 0, allowed: 0, blocked: 0, rewritten: 0, allowlisted: 0 },
+				top: { queries: [], blocked: [], rewritten: [], clients: [] },
+				devices: [],
+				tags: [],
+				allowlist: [],
+				meta: { installed: true, enabled: true, dns: 'dnsmasq.servers', logqueries: 'off', log_size: 64, log_ok: true, truncated: false, updated_at: 1700000000, total_filtered: 0, page: 1, page_size: 100, total_pages: 1 },
+				rows: []
+			})
+		},
+		poll: { add: () => {}, remove: () => {} },
+		'adblock-dashboard.model': model
+	};
+	const dash = loadLuciModule(path.join(RES, 'adblock-dashboard', 'dashboard.js'), env, { requires });
+	const ctrl = dash.createController(await dash.fetchInitial(), { usePoll: false });
+	const banner = ctrl.root.querySelector('.abfd-banner');
+	assert.equal(banner.classList.contains('hidden'), false);
+	assert.match(banner.textContent, /DNS query logging is disabled/);
+	assert.match(banner.textContent, /log_size/);
+	assert.match(banner.textContent, /no flash writes/);
+});
+
+test('35_adblock luci-mod-dashboard include renders two Status cards using charts.kpi and supports legacy fallback', async () => {
+	// 1. OpenWrt 25.12+ (widgets.js + charts.js present -> cards slot)
+	const env = createMockDom();
+	const model = loadLuciModule(path.join(RES, 'adblock-dashboard', 'model.js'), env);
+	const kpiCalls = [];
+	const statsPayload = { total: 1250, allowed: 900, rewritten: 50, blocked: 300, logqueries: 'extra', enabled: true, installed: true };
+	const requires = {
+		fs: {
+			list: () => Promise.resolve([{ name: 'widgets.js', type: 'file' }, { name: 'charts.js', type: 'file' }])
+		},
+		rpc: {
+			declare: (spec) => () => Promise.resolve(spec.method === 'stats' ? statsPayload : {})
+		},
+		poll: { add: () => {}, remove: () => {} },
+		'adblock-dashboard.model': model
+	};
+	const dash = loadLuciModule(path.join(RES, 'adblock-dashboard', 'dashboard.js'), env, { requires });
+	const widget = loadLuciModule(path.join(RES, 'view', 'dashboard', 'include', '35_adblock.js'), env, {
+		requires: Object.assign({ 'adblock-dashboard.dashboard': dash }, requires),
+		LRequire: (name) => {
+			assert.equal(name, 'view.dashboard.lib.charts');
+			return Promise.resolve({
+				kpi: (cfg) => {
+					kpiCalls.push(cfg);
+					const box = env.document.createElement('div');
+					box.setAttribute('class', 'kpi-card');
+					box.textContent = cfg.title + '|' + cfg.value.map((v) => v.textContent).join('') + '|' + cfg.sub.map((s) => (typeof s === 'string' ? s : s.textContent)).join(',');
+					return box;
+				}
+			});
+		}
+	});
+
+	assert.equal(widget.widgets.length, 2);
+	assert.deepEqual(JSON.parse(JSON.stringify(widget.widgets.map((w) => ({ id: w.id, slot: w.slot, order: w.order })))), [
+		{ id: 'adblock-allowed', slot: 'cards', order: 40 },
+		{ id: 'adblock-blocked', slot: 'cards', order: 50 }
+	]);
+
+	const data = await widget.load();
+	const out = widget.render(data);
+	assert.ok(Array.isArray(out.cards) && out.cards.length === 2);
+	assert.equal(out.cards[0].id, 'adblock-allowed');
+	assert.equal(out.cards[1].id, 'adblock-blocked');
+
+	const card0 = out.cards[0].node();
+	const card1 = out.cards[1].node();
+	assert.equal(card0.textContent, 'Allowed + Rewritten|950|Allowed: 900,Rewritten: 50');
+	assert.equal(card1.textContent, 'Blocked|300|Total blocked');
+	assert.equal(kpiCalls.length, 2);
+
+	// 2. Logging disabled state shows "-" and "Query logging off"
+	const offOut = widget.render({
+		caps: data.caps,
+		stats: { total: 0, allowed: 0, rewritten: 0, blocked: 0, logqueries: 'off' }
+	});
+	assert.match(offOut.cards[0].node().textContent, /-\|Query logging off/);
+	assert.match(offOut.cards[1].node().textContent, /-\|Query logging off/);
+
+	// 3. Legacy fallback without widgets.js / charts.js returns retained DOM element
+	const legacyEnv = createMockDom();
+	const legacyModel = loadLuciModule(path.join(RES, 'adblock-dashboard', 'model.js'), legacyEnv);
+	const legacyReq = {
+		fs: { list: () => Promise.resolve([]) },
+		rpc: { declare: () => () => Promise.resolve(statsPayload) },
+		poll: { add: () => {}, remove: () => {} },
+		'adblock-dashboard.model': legacyModel
+	};
+	const legacyDash = loadLuciModule(path.join(RES, 'adblock-dashboard', 'dashboard.js'), legacyEnv, { requires: legacyReq });
+	const legacyWidget = loadLuciModule(path.join(RES, 'view', 'dashboard', 'include', '35_adblock.js'), legacyEnv, {
+		requires: Object.assign({ 'adblock-dashboard.dashboard': legacyDash }, legacyReq)
+	});
+	const legData = await legacyWidget.load();
+	const legEl0 = legacyWidget.render(legData);
+	assert.ok(legEl0.classList.contains('abfd-root'));
+	assert.equal(legacyEnv.head.querySelectorAll('link').length, 0);
+	assert.equal(legEl0.querySelectorAll('.abfd-kpi').length, 2);
+	const legEl1 = legacyWidget.render(legData);
+	assert.equal(legEl1, legEl0, 'legacy fallback retains DOM element across polls');
+});

@@ -147,7 +147,7 @@ def sync(config, apk, output):
         if "local" in package:
             spec = package["local"]
             arch = spec.get("arch", "noarch")
-            directories = [output / config["openwrt"] / target_arch for target_arch in config["architectures"]]
+            directories = [output / target_arch for target_arch in config["architectures"]]
             with tempfile.TemporaryDirectory() as work:
                 archive = build_local_package(apk, package, arch, Path(work))
                 for directory in directories:
@@ -160,7 +160,7 @@ def sync(config, apk, output):
             arch = target_arch if target_arch in package["assets"] else "noarch"
             if arch not in package["assets"]:
                 raise ValueError(f"{package['name']} has no APK for {target_arch}")
-            destination = output / config["openwrt"] / target_arch
+            destination = output / target_arch
             destinations.setdefault(arch, []).append(destination)
 
         for arch, directories in destinations.items():

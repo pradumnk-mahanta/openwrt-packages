@@ -4,12 +4,12 @@ GitHub Actions prepares APKs from the upstream GitHub release assets pinned in
 [feed.json](feed.json) and commits the signed feed under `feed/` on `main`
 after each push, including merges. Routers download it from GitHub's raw URLs.
 
-The initial feed targets OpenWrt **25.12.6**.
+The feed uses an architecture-only layout (`feed/<arch>/packages.adb`), so you do not need to update the feed URL for new OpenWrt point releases. Upstream series-specific packages (currently `mwan3`) follow `openwrt_series` (`25.12`) in [feed.json](feed.json). Legacy `feed/25.12.6/` indexes remain in place until existing routers switch to the new URL.
 
 | Router target | Package architecture | APK index |
 | --- | --- | --- |
-| `x86/64` | `x86_64` | [packages.adb](https://raw.githubusercontent.com/pradumnk-mahanta/openwrt-packages/main/feed/25.12.6/x86_64/packages.adb) |
-| `mediatek/filogic` | `aarch64_cortex-a53` | [packages.adb](https://raw.githubusercontent.com/pradumnk-mahanta/openwrt-packages/main/feed/25.12.6/aarch64_cortex-a53/packages.adb) |
+| `x86/64` | `x86_64` | [packages.adb](https://raw.githubusercontent.com/pradumnk-mahanta/openwrt-packages/main/feed/x86_64/packages.adb) |
+| `mediatek/filogic` | `aarch64_cortex-a53` | [packages.adb](https://raw.githubusercontent.com/pradumnk-mahanta/openwrt-packages/main/feed/aarch64_cortex-a53/packages.adb) |
 
 ## Update package versions
 
@@ -32,11 +32,11 @@ wget -O /etc/apk/keys/openwrt-packages-pm.pem 'https://raw.githubusercontent.com
 ```
 ##### 2. Add the feed
 ```
-printf '%s\n' 'https://raw.githubusercontent.com/pradumnk-mahanta/openwrt-packages/main/feed/25.12.6/${APK_ARCH}/packages.adb' > /etc/apk/repositories.d/openwrt-packages-pm.list
+printf '%s\n' 'https://raw.githubusercontent.com/pradumnk-mahanta/openwrt-packages/main/feed/${APK_ARCH}/packages.adb' > /etc/apk/repositories.d/openwrt-packages-pm.list
 ```
 ##### e.g.
 ```
-printf '%s\n' 'https://raw.githubusercontent.com/pradumnk-mahanta/openwrt-packages/main/feed/25.12.6/aarch64_cortex-a53/packages.adb' > /etc/apk/repositories.d/openwrt-packages-pm.list
+printf '%s\n' 'https://raw.githubusercontent.com/pradumnk-mahanta/openwrt-packages/main/feed/aarch64_cortex-a53/packages.adb' > /etc/apk/repositories.d/openwrt-packages-pm.list
 ```
 ##### 3. Refresh the package index
 ```
@@ -62,6 +62,7 @@ Install the packages you want individually. For example,
 - `luci-app-vantage-aps` — Vantage paired access point monitoring add-on (depends on `luci-app-vantage`)
 - `luci-app-vantage-traffic` — Vantage experimental per-device traffic add-on (depends on `luci-app-vantage`)
 - `luci-app-network-topology` — Interactive network topology and discovered devices dashboard for LuCI (with `luci-mod-dashboard` tab widget)
+- `luci-app-adblock-dashboard` — In-memory DNS stats, device-tagged query logs, and custom device tags dashboard for `adblock-fast` (with `luci-mod-dashboard` Status cards)
 - `luci-app-vantage-tailscale` — Vantage read-only Tailscale status tile add-on (depends on `luci-app-vantage`)
 - `luci-theme-consola` — Consola UniFi-inspired theme and live dashboard
 - `pangolin-cli` — Pangolin CLI and site connector
