@@ -170,22 +170,36 @@ body.dark .abfd-root {
 	grid-template-columns: repeat(4, minmax(0, 1fr));
 	gap: 12px;
 }
+.abfd-root button.abfd-kpi,
 .abfd-root .abfd-kpi {
 	appearance: none;
+	display: flex;
+	flex-direction: column;
+	align-items: flex-start;
+	justify-content: flex-start;
+	gap: 6px;
 	text-align: left;
 	width: 100%;
+	height: auto;
+	min-height: 98px;
+	line-height: 1.3;
+	white-space: normal;
+	overflow: visible;
+	padding: 16px 18px;
+	margin: 0;
 	background: var(--abfd-bg);
 	border: 1px solid var(--abfd-border);
 	border-radius: var(--abfd-radius);
-	padding: 14px 16px;
 	cursor: pointer;
 	box-shadow: var(--abfd-shadow);
 	transition: border-color 140ms ease, background 140ms ease, transform 120ms ease;
 }
+.abfd-root button.abfd-kpi:hover,
 .abfd-root .abfd-kpi:hover {
 	border-color: var(--abfd-border-strong);
 	background: var(--abfd-hover);
 }
+.abfd-root button.abfd-kpi.is-active,
 .abfd-root .abfd-kpi.is-active {
 	border-color: var(--kpi-color, var(--abfd-accent));
 	box-shadow: 0 0 0 1px var(--kpi-color, var(--abfd-accent));
@@ -201,24 +215,31 @@ body.dark .abfd-root {
 	display: flex;
 	align-items: center;
 	gap: 6px;
-	margin-bottom: 6px;
+	width: 100%;
+	margin: 0;
 }
 .abfd-root .abfd-kpi-dot {
+	flex: 0 0 auto;
 	width: 8px;
 	height: 8px;
 	border-radius: 50%;
 	background: var(--kpi-color, var(--abfd-accent));
 }
 .abfd-root .abfd-kpi-val {
-	font-size: 26px;
+	display: block;
+	width: 100%;
+	font-size: 28px;
 	font-weight: 700;
 	line-height: 1.15;
 	color: var(--kpi-color, var(--abfd-text));
 }
 .abfd-root .abfd-kpi-total .abfd-kpi-val { color: var(--abfd-text); }
 .abfd-root .abfd-kpi-sub {
-	margin-top: 4px;
+	display: block;
+	width: 100%;
+	margin: 0;
 	font-size: 12px;
+	line-height: 1.3;
 	color: var(--abfd-text-3);
 }
 
@@ -236,15 +257,20 @@ body.dark .abfd-root {
 	border: 1px solid var(--abfd-border);
 	gap: 2px;
 }
+.abfd-root button.abfd-tab-btn,
 .abfd-root .abfd-tab-btn {
 	appearance: none;
+	height: auto;
+	min-height: 0;
 	border: 0;
 	background: transparent;
 	color: var(--abfd-text-2);
 	padding: 4px 10px;
+	margin: 0;
 	border-radius: 6px;
 	font-size: 12px;
 	font-weight: 500;
+	line-height: 1.3;
 	cursor: pointer;
 }
 .abfd-root .abfd-tab-btn:hover { color: var(--abfd-text); }
@@ -258,9 +284,12 @@ body.dark .abfd-root {
 	flex-direction: column;
 	gap: 6px;
 }
+.abfd-root button.abfd-rank-row,
 .abfd-root .abfd-rank-row {
 	appearance: none;
 	width: 100%;
+	height: auto;
+	min-height: 32px;
 	text-align: left;
 	position: relative;
 	overflow: hidden;
@@ -268,12 +297,14 @@ body.dark .abfd-root {
 	background: var(--abfd-bg-muted);
 	border-radius: 8px;
 	padding: 7px 10px;
+	margin: 0;
 	cursor: pointer;
 	display: flex;
 	align-items: center;
 	justify-content: space-between;
 	gap: 10px;
 	color: var(--abfd-text);
+	white-space: normal;
 }
 .abfd-root .abfd-rank-row:hover {
 	border-color: var(--abfd-border-strong);
@@ -329,12 +360,16 @@ body.dark .abfd-root {
 	color: var(--abfd-text-2);
 	margin-right: 4px;
 }
+.abfd-root button.abfd-chip,
 .abfd-root .abfd-chip {
 	appearance: none;
 	display: inline-flex;
 	align-items: center;
 	gap: 5px;
+	height: auto;
+	min-height: 0;
 	padding: 4px 10px;
+	margin: 0;
 	border-radius: 999px;
 	border: 1px solid var(--abfd-border);
 	background: var(--abfd-bg-muted);
@@ -471,13 +506,17 @@ body.dark .abfd-root {
 	align-items: center;
 	gap: 4px;
 }
+.abfd-root button.abfd-device-btn,
 .abfd-root .abfd-device-btn {
 	appearance: none;
+	height: auto;
+	min-height: 0;
 	border: 1px solid color-mix(in srgb, var(--tag-color, var(--abfd-accent)) 30%, transparent);
 	background: color-mix(in srgb, var(--tag-color, var(--abfd-accent)) 12%, transparent);
 	color: var(--tag-color, var(--abfd-accent));
 	border-radius: 6px;
 	padding: 2px 7px;
+	margin: 0;
 	font-size: 12px;
 	font-weight: 600;
 	cursor: pointer;
@@ -509,18 +548,24 @@ body.dark .abfd-root {
 	line-height: 1.4;
 }
 .abfd-root .abfd-user-tag:hover { border-color: var(--abfd-border-strong); color: var(--abfd-text); }
+.abfd-root button.abfd-domain-btn,
 .abfd-root .abfd-domain-btn {
 	appearance: none;
+	height: auto;
+	min-height: 0;
 	border: 0;
 	background: transparent;
 	padding: 0;
+	margin: 0;
 	color: var(--abfd-text);
 	font-family: var(--abfd-mono);
 	font-size: 12px;
 	font-weight: 500;
+	line-height: 1.35;
 	text-align: left;
 	cursor: pointer;
 	word-break: break-all;
+	white-space: normal;
 }
 .abfd-root .abfd-domain-btn:hover { color: var(--abfd-accent); text-decoration: underline; }
 .abfd-root .abfd-allow-badge {

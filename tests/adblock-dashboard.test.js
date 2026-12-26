@@ -306,7 +306,7 @@ test('package layout, LF line endings, metadata, ACL isolation, and security con
 	const pkg = feed.packages.find((p) => p.name === 'luci-app-adblock-fast-dashboard');
 	assert.ok(pkg, 'feed.json contains luci-app-adblock-fast-dashboard');
 	assert.equal(pkg.local.arch, 'noarch');
-	assert.equal(pkg.local.revision, 3);
+	assert.equal(pkg.local.revision, 4);
 	for (const dep of ['luci-base', 'rpcd-mod-ucode', 'ucode-mod-fs', 'ucode-mod-uci']) {
 		assert.match(pkg.local.depends, new RegExp(`\\b${dep}\\b`));
 	}
@@ -322,6 +322,7 @@ test('package layout, LF line endings, metadata, ACL isolation, and security con
 
 	const css = fs.readFileSync(cssPath, 'utf8');
 	assert.match(css, /\.abfd-root\s*\{[\s\S]*--background-color-high[\s\S]*--success-color-high[\s\S]*--error-color-high/);
+	assert.match(css, /\.abfd-root button\.abfd-kpi[\s\S]*flex-direction:\s*column[\s\S]*height:\s*auto[\s\S]*min-height:\s*98px/);
 	assert.match(css, /\.abfd-status-pill\.is-allowed/);
 	assert.match(css, /\.abfd-status-pill\.is-blocked/);
 	assert.match(css, /\.abfd-status-pill\.is-rewritten/);
