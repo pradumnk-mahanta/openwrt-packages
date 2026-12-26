@@ -273,7 +273,13 @@ test('package layout, LF line endings, metadata, ACL isolation, and security con
 	assert.equal(fs.existsSync(path.join(PKG, 'etc', 'config', 'adblock-dashboard')), false, 'must not ship static config that overwrites user tags on upgrade');
 
 	const ucode = fs.readFileSync(ucodePath, 'utf8');
-	assert.match(ucode, /popen\(bin \+ ' -e dnsmasq', 'r'\)/, 'strictly reads in-memory logread with fixed args');
+	assert.match(ucode, /popen\(bin \+ ' -l ' \+ MAX_LOG_LINES \+ ' -e dnsmasq', 'r'\)/, 'bounds in-memory logread with fixed -l limit');
+	assert.match(ucode, /let chunks = \[\];[\s\S]*join\('', chunks\)/, 'avoids per-chunk 2 MiB substr copies');
+	assert.match(ucode, /function get_snapshot\(force\) \{[\s\S]{0,220}log_cache\.tag_rev == tag_rev[\s\S]*let raw = read_logread_tail\(\);/, 'short-circuits cache TTL before calling logread');
+	assert.match(ucode, /status:\s*\{\s*call:\s*function\(\)\s*\{\s*let cfg = load_adblock_config\(\);/, 'status reads config without calling get_snapshot');
+	assert.match(ucode, /read_ipv6_neighbors\(\)/, 'maps IPv6 SLAAC/ULA addresses to MAC via neighbor table');
+	assert.match(ucode, /function canon_ip\(v\)/, 'canonicalizes IPv6 addresses before map lookup');
+	assert.match(ucode, /set_mac_name\(mac_name, mac, name, 'lease', 20\)/, 'populates MAC-to-hostname map from active DHCP leases for IPv6 matching');
 	assert.equal(/system\s*\(|logfacility|\/var\/log/.test(ucode), false, 'must remain strictly in-memory with no shell execution');
 	assert.equal(/\\x00/.test(ucode), false, 'avoids NUL byte in POSIX regex literals');
 	assert.equal(/\(\?:/.test(ucode), false, 'avoids non-capturing groups (?:...) unsupported by musl POSIX ERE');
@@ -291,7 +297,7 @@ test('package layout, LF line endings, metadata, ACL isolation, and security con
 	const pkg = feed.packages.find((p) => p.name === 'luci-app-adblock-fast-dashboard');
 	assert.ok(pkg, 'feed.json contains luci-app-adblock-fast-dashboard');
 	assert.equal(pkg.local.arch, 'noarch');
-	assert.equal(pkg.local.revision, 1);
+	assert.equal(pkg.local.revision, 2);
 	for (const dep of ['luci-base', 'rpcd-mod-ucode', 'ucode-mod-fs', 'ucode-mod-uci']) {
 		assert.match(pkg.local.depends, new RegExp(`\\b${dep}\\b`));
 	}

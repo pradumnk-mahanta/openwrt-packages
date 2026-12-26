@@ -220,7 +220,7 @@
       "version": "1.0.0",
       "local": {
         "arch": "noarch",
-        "revision": 1,
+        "revision": 2,
         "url": "https://github.com/pradumnk-mahanta/openwrt-packages",
         "description": "In-memory DNS stats, device-tagged logs, and dashboard widgets for adblock-fast",
         "depends": "luci-base rpcd-mod-ucode ucode-mod-fs ucode-mod-uci"
