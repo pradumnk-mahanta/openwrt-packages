@@ -101,6 +101,16 @@ body.dark .abfd-root {
 	background: var(--abfd-green-soft);
 	border-color: color-mix(in srgb, var(--abfd-green) 28%, transparent);
 }
+.abfd-root .abfd-meta-pill.is-warn {
+	color: var(--abfd-orange);
+	background: var(--abfd-orange-soft);
+	border-color: color-mix(in srgb, var(--abfd-orange) 32%, transparent);
+}
+.abfd-root .abfd-meta-pill.is-info {
+	color: var(--abfd-blue);
+	background: var(--abfd-blue-soft);
+	border-color: color-mix(in srgb, var(--abfd-blue) 32%, transparent);
+}
 .abfd-root .abfd-meta-dot {
 	width: 7px;
 	height: 7px;

@@ -178,6 +178,7 @@ function createController(initial, opts) {
 	livePill.appendChild(liveText);
 
 	const ramPill = el('span', { class: 'abfd-meta-pill', text: 'RAM log' });
+	const sourcePill = el('span', { class: 'abfd-meta-pill hidden' });
 	const updatedEl = el('span', { class: 'abfd-updated' });
 
 	const autoBtn = el('button', {
@@ -208,6 +209,7 @@ function createController(initial, opts) {
 		el('div', { class: 'abfd-title-group' }, [
 			el('h2', { text: 'Adblock Fast Dashboard' }),
 			livePill,
+			sourcePill,
 			ramPill
 		]),
 		el('div', { class: 'abfd-controls' }, [
@@ -584,7 +586,31 @@ function createController(initial, opts) {
 		livePill.classList.toggle('is-live', state.autoRefresh);
 		liveText.textContent = state.autoRefresh ? 'Live' : 'Paused';
 		autoBtn.textContent = state.autoRefresh ? 'Pause' : 'Resume';
-		ramPill.textContent = 'RAM log: ' + (meta.log_size || 64) + ' KiB';
+		ramPill.textContent = 'RAM buffer: ' + (meta.log_size || 64) + ' KiB';
+
+		if (!meta.source) {
+			sourcePill.classList.add('hidden');
+		}
+		else {
+			sourcePill.classList.remove('hidden');
+			sourcePill.classList.toggle('is-live', meta.source === 'collector');
+			sourcePill.classList.toggle('is-warn', meta.source === 'fallback');
+			sourcePill.classList.toggle('is-info', meta.source === 'backfilling');
+			if (meta.source === 'collector') {
+				const buffered = model.formatNumber(meta.rows_buffered || 0);
+				sourcePill.textContent = 'Collector · ' + buffered + ' rows';
+				sourcePill.setAttribute('title', 'Streaming uloop + ubus collector active (zero flash writes)');
+			}
+			else if (meta.source === 'backfilling') {
+				sourcePill.textContent = 'Backfilling…';
+				sourcePill.setAttribute('title', 'Reading existing RAM log buffer once at nice 19 before live streaming');
+			}
+			else {
+				sourcePill.textContent = 'Fallback (12k lines)';
+				sourcePill.setAttribute('title', 'Collector daemon unavailable; showing bounded logread fallback');
+			}
+		}
+
 		const t = model.formatUpdatedTime(meta.updated_at);
 		updatedEl.textContent = t ? ('Updated ' + t) : '';
 	}
@@ -625,7 +651,21 @@ function createController(initial, opts) {
 			else if (meta.log_ok === false) {
 				notes.push(el('div', {}, [el('strong', { text: 'logread unavailable: ' }), 'Unable to read in-memory dnsmasq logs.']));
 			}
-			else if (meta.truncated) {
+			else if (meta.source === 'fallback') {
+				notes.push(el('div', {}, [
+					el('strong', { text: 'Collector unavailable (fallback mode): ' }),
+					'Showing only the latest 12,000 log lines. Check ',
+					el('code', { text: '/etc/init.d/adblock-dashboard status' }),
+					' to restore full streaming counts.'
+				]));
+			}
+			else if (meta.source === 'backfilling') {
+				notes.push(el('div', {}, [
+					el('strong', { text: 'Backfilling RAM log: ' }),
+					'Counts are updating progressively in the background before live streaming begins.'
+				]));
+			}
+			else if (meta.truncated && meta.source !== 'collector') {
 				notes.push(el('div', {}, [
 					'Showing the newest in-memory entries (buffer limit reached; RAM log size ',
 					String(meta.log_size || 64),
@@ -645,8 +685,16 @@ function createController(initial, opts) {
 
 	function renderKpis() {
 		const s = (state.data && state.data.summary) || { total: 0, allowed: 0, blocked: 0, rewritten: 0 };
+		const meta = (state.data && state.data.meta) || {};
 		kpiTotal.valEl.textContent = model.formatNumber(s.total);
-		kpiTotal.subEl.textContent = 'In-memory log window';
+		if (meta.source === 'collector')
+			kpiTotal.subEl.textContent = 'Full session (' + model.formatNumber(meta.rows_buffered || 0) + ' rows buffered)';
+		else if (meta.source === 'backfilling')
+			kpiTotal.subEl.textContent = 'Backfilling RAM log…';
+		else if (meta.source === 'fallback')
+			kpiTotal.subEl.textContent = 'Fallback: last 12k lines';
+		else
+			kpiTotal.subEl.textContent = 'In-memory log window';
 		kpiAllowed.valEl.textContent = model.formatNumber(s.allowed);
 		kpiAllowed.subEl.textContent = model.formatPct(s.allowed, s.total) + ' of total';
 		kpiBlocked.valEl.textContent = model.formatNumber(s.blocked);

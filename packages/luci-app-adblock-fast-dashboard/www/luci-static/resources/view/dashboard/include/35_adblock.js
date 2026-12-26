@@ -88,9 +88,10 @@ return baseclass.extend({
 			? [E('em', {}, ['Unavailable'])]
 			: (loggingOff
 				? [E('em', {}, ['Query logging off'])]
-				: ['Allowed: ' + model.formatNumber(allowed), 'Rewritten: ' + model.formatNumber(rewritten)]);
+				: ['Allowed: ' + model.formatNumber(allowed), 'Rewritten: ' + model.formatNumber(rewritten), stats.source === 'fallback' ? 'Fallback (12k lines)' : null].filter(Boolean));
 
 		return charts.kpi({
+			icon: 'adblock-allowed',
 			title: 'Allowed + Rewritten',
 			value: [valueSpan(valueText, color)],
 			sub
@@ -107,9 +108,10 @@ return baseclass.extend({
 			? [E('em', {}, ['Unavailable'])]
 			: (loggingOff
 				? [E('em', {}, ['Query logging off'])]
-				: ['Total blocked']);
+				: [stats.source === 'fallback' ? 'Fallback (12k lines)' : (stats.source === 'backfilling' ? 'Backfilling…' : 'Total blocked')]);
 
 		return charts.kpi({
+			icon: 'adblock-blocked',
 			title: 'Blocked',
 			value: [valueSpan(valueText, color)],
 			sub
