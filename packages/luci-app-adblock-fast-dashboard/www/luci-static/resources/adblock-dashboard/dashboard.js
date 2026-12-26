@@ -119,7 +119,7 @@ function fetchQuery(params) {
 		p.tag || '',
 		p.domain || '',
 		p.allowlist || 'all',
-		!!p.hide_noise
+		p.hide_noise === undefined ? true : !!p.hide_noise
 	)).then(
 		(res) => {
 			if (!res || typeof res !== 'object' || !res.meta || !res.summary) {
@@ -134,7 +134,7 @@ function fetchQuery(params) {
 function fetchInitial() {
 	return Promise.all([
 		warmCss(),
-		fetchQuery({ page: 1, status: 'all', allowlist: 'all' }),
+		fetchQuery({ page: 1, status: 'all', allowlist: 'all', hide_noise: true }),
 		Promise.resolve().then(() => callTags()).catch(() => ({ devices: [] }))
 	]).then(([, queryRes, tagData]) => ({
 		queryData: queryRes ? queryRes.data : null,
@@ -156,7 +156,7 @@ function createController(initial, opts) {
 			tag: '',
 			domain: '',
 			allowlist: 'all',
-			hide_noise: false
+			hide_noise: true
 		},
 		topTab: 'queries',
 		allowlistOpen: false,
@@ -770,10 +770,25 @@ function createController(initial, opts) {
 				const pct = Math.max(4, Math.round((cli.total * 100) / maxC));
 				const cIdx = model.hashColorIndex(cli.id, COLOR_SLOTS);
 				const tagPills = (cli.tags || []).slice(0, 2).map((t) => el('span', { class: 'abfd-user-tag', text: t }));
+				const blockedCount = Math.max(0, Number(cli.blocked) || 0);
+				const allowedCount = Math.max(0, (Number(cli.total) || 0) - blockedCount);
+				const countPills = [];
+				if (allowedCount > 0 || blockedCount === 0) {
+					countPills.push(el('span', {
+						class: 'abfd-status-pill is-allowed',
+						text: model.formatNumber(allowedCount)
+					}));
+				}
+				if (blockedCount > 0) {
+					countPills.push(el('span', {
+						class: 'abfd-status-pill is-blocked',
+						text: model.formatNumber(blockedCount)
+					}));
+				}
 				return el('button', {
 					type: 'button',
 					class: 'abfd-rank-row',
-					title: model.describeSource(cli.source) + ' · ' + (cli.ip || cli.id) + ' · ' + cli.blocked + ' blocked',
+					title: model.describeSource(cli.source) + ' · ' + (cli.ip || cli.id) + ' · ' + allowedCount + ' allowed, ' + blockedCount + ' blocked',
 					onClick: () => toggleDeviceFilter(cli.id)
 				}, [
 					el('span', { class: 'abfd-rank-bar', style: 'width:' + pct + '%' }),
@@ -781,7 +796,7 @@ function createController(initial, opts) {
 						el('span', { class: 'abfd-device-btn abfd-c' + cIdx, text: cli.name }),
 						...tagPills
 					]),
-					el('span', { class: 'abfd-rank-count', text: model.formatNumber(cli.total) + (cli.blocked ? (' (' + cli.blocked + ' blk)') : '') })
+					el('span', { class: 'abfd-rank-counts' }, countPills)
 				]);
 			}));
 		}

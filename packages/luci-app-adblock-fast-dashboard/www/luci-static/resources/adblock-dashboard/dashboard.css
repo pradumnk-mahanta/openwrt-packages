@@ -356,6 +356,15 @@ body.dark .abfd-root {
 	color: var(--abfd-text-2);
 	white-space: nowrap;
 }
+.abfd-root .abfd-rank-counts {
+	position: relative;
+	z-index: 1;
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	flex: 0 0 auto;
+	white-space: nowrap;
+}
 
 /* Strip for tags & allow list */
 .abfd-root .abfd-chip-strip {
