@@ -22,6 +22,7 @@ import { popen, readfile, stat, writefile } from 'fs';
 const TAG_CONFIG = 'adblock-dashboard';
 const TAG_CONFIG_PATH = '/etc/config/adblock-dashboard';
 const MAX_LOG_BYTES = 2097152;
+const MAX_LOG_LINES = 20000;
 const MAX_EVENTS = 10000;
 const MAX_PENDING = 96;
 const MAX_ANSWERS = 3;
@@ -30,7 +31,7 @@ const MAX_DEVICES = 200;
 const MAX_PAGE_SIZE = 100;
 const MAX_TAGS_PER_DEVICE = 8;
 const MAX_FILE_BYTES = 262144;
-const CACHE_TTL_S = 5;
+const CACHE_TTL_S = 8;
 const DEVICE_CACHE_TTL_S = 15;
 
 // Precompiled patterns (avoid per-line musl regex compilation cost).
@@ -58,6 +59,7 @@ const RE_SAFE_PATH = /^\/(tmp|var)\/[A-Za-z0-9_./-]+$/;
 const RE_DNSMASQ_CONF_EXTRA = /^[ \t]*log-queries[ \t]*=[ \t]*(extra|proto)[ \t]*$/i;
 const RE_DOMAIN = /^[a-z0-9_.-]+$/;
 const RE_TOKEN_KV = /^(status|device|tag|ip|mac|domain|url|type|response|origin):(.+)$/;
+const RE_NEIGH6 = /^([0-9A-Fa-f:]+)[ \t]+.*lladdr[ \t]+([0-9A-Fa-f:.-]+)/;
 const RE_CNAME_VAL = /^<CNAME>$/i;
 const RE_NODATA = /^NODATA(-IPv[46])?$/i;
 
@@ -118,6 +120,32 @@ function norm_ip(v) {
 	if (index(s, ':') >= 0 && match(s, RE_IPV6))
 		return s;
 	return '';
+}
+
+function canon_ip(v) {
+	let s = norm_ip(v);
+	if (!length(s) || index(s, ':') < 0)
+		return s;
+	let halves = split(s, '::');
+	if (length(halves) > 2)
+		return s;
+	let left = length(halves[0]) ? split(halves[0], ':') : [];
+	let right = (length(halves) == 2 && length(halves[1])) ? split(halves[1], ':') : [];
+	let missing = 8 - length(left) - length(right);
+	if (length(halves) == 2 && missing < 0)
+		return s;
+	if (length(halves) == 1 && length(left) != 8)
+		return s;
+	let parts = [];
+	for (let h in left)
+		push(parts, sprintf('%x', hex(h)));
+	if (length(halves) == 2) {
+		for (let i = 0; i < missing; i++)
+			push(parts, '0');
+	}
+	for (let h in right)
+		push(parts, sprintf('%x', hex(h)));
+	return join(':', parts);
 }
 
 function norm_mac(v) {
@@ -281,7 +309,7 @@ function load_custom_tags() {
 		if (length(mac))
 			by_mac[mac] = rec;
 		if (length(ip))
-			by_ip[ip] = rec;
+			by_ip[canon_ip(ip)] = rec;
 	});
 
 	return { by_mac, by_ip, list };
@@ -300,12 +328,13 @@ function set_device_entry(ip_map, ip, name, mac, source, prio) {
 	let nip = norm_ip(ip);
 	if (!length(nip))
 		return;
-	let cur = ip_map[nip];
+	let key = canon_ip(nip);
+	let cur = ip_map[key];
 	let clean = clean_hostname(name);
 	let nmac = norm_mac(mac);
 
 	if (!cur) {
-		ip_map[nip] = { ip: nip, name: clean, mac: nmac, source: length(clean) ? source : 'ip', prio: length(clean) ? prio : 99 };
+		ip_map[key] = { ip: nip, name: clean, mac: nmac, source: length(clean) ? source : 'ip', prio: length(clean) ? prio : 99 };
 		return;
 	}
 	if (length(nmac) && !length(cur.mac))
@@ -315,6 +344,44 @@ function set_device_entry(ip_map, ip, name, mac, source, prio) {
 		cur.source = source;
 		cur.prio = prio;
 	}
+}
+
+function set_mac_name(mac_name, mac, name, source, prio) {
+	let nmac = norm_mac(mac);
+	let clean = clean_hostname(name);
+	if (!length(nmac) || !length(clean))
+		return;
+	let cur = mac_name[nmac];
+	if (!cur || prio < cur.prio)
+		mac_name[nmac] = { name: clean, source, prio };
+}
+
+function read_ipv6_neighbors() {
+	let out = [];
+	let bin = stat('/sbin/ip') ? '/sbin/ip' : (stat('/usr/sbin/ip') ? '/usr/sbin/ip' : null);
+	if (!bin)
+		return out;
+	let p = popen(bin + ' -6 neigh show', 'r');
+	if (!p)
+		return out;
+	let buf = '';
+	while (length(buf) < MAX_FILE_BYTES) {
+		let chunk = p.read(16384);
+		if (type(chunk) != 'string' || !length(chunk))
+			break;
+		buf += chunk;
+	}
+	p.close();
+	for (let line in split(buf, '\n')) {
+		let m = match(trim(line), RE_NEIGH6);
+		if (!m)
+			continue;
+		let ip = norm_ip(m[1]);
+		let mac = norm_mac(m[2]);
+		if (length(ip) && length(mac))
+			push(out, [ ip, mac ]);
+	}
+	return out;
 }
 
 function load_device_context(force) {
@@ -374,8 +441,7 @@ function load_device_context(force) {
 				set_device_entry(ip_map, ip, name, primary_mac, 'static', 10);
 
 			for (let m in macs) {
-				if (length(name) && !mac_name[m])
-					mac_name[m] = { name, source: 'static', prio: 10 };
+				set_mac_name(mac_name, m, name, 'static', 10);
 				if (length(ip) && !mac_ip[m])
 					mac_ip[m] = ip;
 			}
@@ -406,6 +472,8 @@ function load_device_context(force) {
 				register_host_name(local_hosts, name, dnsmasq_domain);
 			if (length(mac) && length(ip) && !mac_ip[mac])
 				mac_ip[mac] = ip;
+			if (length(mac) && length(name))
+				set_mac_name(mac_name, mac, name, 'lease', 20);
 			if (length(mac) && mac_name[mac]) {
 				set_device_entry(ip_map, ip, mac_name[mac].name, mac, mac_name[mac].source, mac_name[mac].prio);
 			}
@@ -482,6 +550,16 @@ function load_device_context(force) {
 		}
 	}
 
+	// Backfill IPv6 -> MAC -> DHCP/static name from the kernel IPv6 neighbor table.
+	for (let pair in read_ipv6_neighbors()) {
+		let ip = pair[0];
+		let mac = pair[1];
+		if (mac_name[mac])
+			set_device_entry(ip_map, ip, mac_name[mac].name, mac, mac_name[mac].source, mac_name[mac].prio);
+		else
+			set_device_entry(ip_map, ip, '', mac, 'ip', 99);
+	}
+
 	// Merge router loopback entry cleanly.
 	set_device_entry(ip_map, '127.0.0.1', 'localhost', '', 'hosts', 40);
 	set_device_entry(ip_map, '::1', 'localhost', '', 'hosts', 40);
@@ -518,12 +596,13 @@ function is_local_host(domain, ctx) {
 
 function resolve_device(raw_ip, ctx) {
 	let ip = norm_ip(raw_ip);
-	let auto = length(ip) ? ctx.ip_map[ip] : null;
+	let ip_key = canon_ip(ip);
+	let auto = length(ip_key) ? ctx.ip_map[ip_key] : null;
 	let mac = auto ? auto.mac : '';
 	let auto_name = (auto && length(auto.name)) ? auto.name : '';
 	let auto_source = auto ? auto.source : 'ip';
 
-	let custom = (length(mac) && ctx.custom.by_mac[mac]) ? ctx.custom.by_mac[mac] : ((length(ip) && ctx.custom.by_ip[ip]) ? ctx.custom.by_ip[ip] : null);
+	let custom = (length(mac) && ctx.custom.by_mac[mac]) ? ctx.custom.by_mac[mac] : ((length(ip_key) && ctx.custom.by_ip[ip_key]) ? ctx.custom.by_ip[ip_key] : null);
 	let label = (custom && length(custom.label)) ? custom.label : '';
 	let tags = custom ? custom.tags : [];
 	let name = length(label) ? label : (length(auto_name) ? auto_name : (length(ip) ? ip : raw_ip));
@@ -546,12 +625,13 @@ function read_logread_tail() {
 	if (!bin)
 		return { ok: false, text: '', truncated: false, total_bytes: 0 };
 
-	// Strictly fixed in-memory command (no user-controlled arguments, zero flash I/O).
-	let p = popen(bin + ' -e dnsmasq', 'r');
+	// Strictly fixed in-memory command bounded with -l (no user args, zero flash I/O).
+	let p = popen(bin + ' -l ' + MAX_LOG_LINES + ' -e dnsmasq', 'r');
 	if (!p)
 		return { ok: false, text: '', truncated: false, total_bytes: 0 };
 
-	let buf = '';
+	let chunks = [];
+	let buf_bytes = 0;
 	let total = 0;
 	let truncated = false;
 
@@ -559,15 +639,22 @@ function read_logread_tail() {
 		let chunk = p.read(65536);
 		if (type(chunk) != 'string' || !length(chunk))
 			break;
-		total += length(chunk);
-		buf += chunk;
-		if (length(buf) > MAX_LOG_BYTES) {
-			buf = substr(buf, length(buf) - MAX_LOG_BYTES);
+		let clen = length(chunk);
+		total += clen;
+		push(chunks, chunk);
+		buf_bytes += clen;
+		while (buf_bytes > MAX_LOG_BYTES && length(chunks) > 1) {
+			buf_bytes -= length(shift(chunks));
 			truncated = true;
 		}
 	}
 	p.close();
 
+	let buf = length(chunks) ? join('', chunks) : '';
+	if (length(buf) > MAX_LOG_BYTES) {
+		buf = substr(buf, length(buf) - MAX_LOG_BYTES);
+		truncated = true;
+	}
 	if (truncated) {
 		let nl = index(buf, '\n');
 		if (nl >= 0)
@@ -977,13 +1064,19 @@ function parse_dnsmasq_log(text, cfg, ctx) {
 
 function get_snapshot(force) {
 	let now = now_sec();
+	// Short-circuit on TTL before spawning logread or reading UCI.
+	if (!force && log_cache && now >= log_cache.at && now - log_cache.at < CACHE_TTL_S && log_cache.tag_rev == tag_rev) {
+		return log_cache.data;
+	}
+
 	let cfg = load_adblock_config();
 	let ctx = load_device_context(force);
 	let raw = read_logread_tail();
 	let tail_sig = (length(raw.text) > 128) ? substr(raw.text, length(raw.text) - 128) : raw.text;
 	let sig = sprintf('%d:%s:%d:%s', raw.total_bytes, tail_sig, tag_rev, join(',', cfg.allowed_domain));
 
-	if (!force && log_cache && now >= log_cache.at && now - log_cache.at < CACHE_TTL_S && log_cache.sig === sig) {
+	if (!force && log_cache && log_cache.tag_rev == tag_rev && log_cache.sig === sig) {
+		log_cache.at = now;
 		return log_cache.data;
 	}
 
@@ -1154,7 +1247,7 @@ function get_snapshot(force) {
 		rows
 	};
 
-	log_cache = { at: now, sig, data };
+	log_cache = { at: now, tag_rev, sig, data };
 	return data;
 }
 
@@ -1274,16 +1367,17 @@ function filter_rows(rows, args) {
 const methods = {
 	status: {
 		call: function() {
-			let snap = get_snapshot(false);
+			let cfg = load_adblock_config();
+			let log_ok = (stat('/sbin/logread') != null || stat('/usr/sbin/logread') != null);
 			return {
-				installed: snap.cfg.installed,
-				enabled: snap.cfg.enabled,
-				dns: snap.cfg.dns,
-				logqueries: snap.cfg.logqueries,
-				log_size: snap.cfg.log_size,
-				log_ok: snap.log_ok,
-				allowed_domain: snap.cfg.allowed_domain,
-				updated_at: snap.updated_at
+				installed: cfg.installed,
+				enabled: cfg.enabled,
+				dns: cfg.dns,
+				logqueries: cfg.logqueries_cfg,
+				log_size: cfg.log_size,
+				log_ok,
+				allowed_domain: cfg.allowed_domain,
+				updated_at: time()
 			};
 		}
 	},
