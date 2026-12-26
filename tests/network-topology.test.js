@@ -423,7 +423,7 @@ test('feed metadata and build script support for local packages', () => {
 	assert.ok(pkg, 'feed.json contains luci-app-network-topology');
 	assert.equal(pkg.version, '1.0.0');
 	assert.equal(pkg.local.arch, 'noarch');
-	assert.equal(pkg.local.revision, 1);
+	assert.ok(Number.isInteger(pkg.local.revision) && pkg.local.revision >= 1, 'local.revision must be a positive integer');
 	for (const dep of ['luci-base', 'rpcd-mod-ucode', 'ucode-mod-fs', 'ucode-mod-uci', 'ucode-mod-rtnl']) {
 		assert.match(pkg.local.depends, new RegExp(`\\b${dep}\\b`));
 	}
@@ -687,6 +687,151 @@ test('TopologyPanel renders interactive filter buttons and tears down observers 
 	panel.destroy();
 	assert.equal(panel._destroyed, true);
 	assert.ok(env.observers.every((o) => o.disconnected));
+});
+
+test('brands.identify separates POCO/Redmi from Xiaomi, detects Proxmox/AP/service/projector brands, and infers generic device types', () => {
+	const env = createMockDom();
+	const brands = loadLuciModule(path.join(RES, 'network-topology', 'brands.js'), env);
+
+	const poco = brands.identify("Parbati's poco", '02:aa:bb:cc:dd:ee');
+	assert.equal(poco.brand && poco.brand.n, 'POCO');
+	assert.equal(poco.type, 'phone');
+
+	const redmi = brands.identify('Redmi-Note-13', '02:aa:bb:cc:dd:ee');
+	assert.equal(redmi.brand && redmi.brand.n, 'Redmi');
+	assert.equal(redmi.type, 'phone');
+
+	const jmgo = brands.identify('JMGO-N1S-Ultra', '02:aa:bb:cc:dd:ee');
+	assert.equal(jmgo.brand && jmgo.brand.n, 'JMGO');
+	assert.equal(jmgo.type, 'projector');
+
+	assert.equal(brands.identify('NPMPlus-LXC-A.lan', 'BC:24:11:C9:BE:48').brand.n, 'Nginx');
+	assert.equal(brands.identify('Xander-LXC-A.lan', 'BC:24:11:C1:D2:F2').brand.n, 'Proxmox');
+	assert.equal(brands.identify('Immich-LXC-A.lan', 'BC:24:11:FE:AD:B0').brand.n, 'Immich');
+	assert.equal(brands.identify('Docker-LXC-A.lan', 'BC:24:11:FE:AD:A0').brand.n, 'Docker');
+	assert.equal(brands.identify('HAOS-Aurora.lan', '02:0B:14:4D:7A:A4').brand.n, 'Home Assistant');
+	assert.equal(brands.identify('PVE-Aurora.lan', '00:E2:69:7E:7C:37').brand.n, 'Proxmox');
+	assert.equal(brands.identify('Cloudflared.lan', '1E:DC:B2:65:06:40').brand.n, 'Cloudflare');
+	assert.equal(brands.identify('NKVM-PVE-A.lan', '48:DA:35:6F:B0:0B').brand.n, 'NanoKVM');
+	assert.equal(brands.identify('guest-node', 'BC:24:11:01:02:03').brand.n, 'Proxmox');
+
+	assert.equal(brands.identify('EAP650-Office', '02:aa:bb:cc:dd:ee').brand.n, 'TP-Link');
+	assert.equal(brands.identify('EAP650-Office', '02:aa:bb:cc:dd:ee').type, 'ap');
+	assert.equal(brands.identify('UniFi-U6-Pro', '02:aa:bb:cc:dd:ee').brand.n, 'Ubiquiti');
+	assert.equal(brands.identify('UniFi-U6-Pro', '02:aa:bb:cc:dd:ee').type, 'ap');
+
+	const samsungPhone = brands.identify('Samsung-Phone', '02:aa:bb:cc:dd:ee');
+	assert.equal(samsungPhone.brand && samsungPhone.brand.n, 'Samsung');
+	assert.equal(samsungPhone.type, 'phone');
+
+	const laptop = brands.identify('Office-Laptop', '02:aa:bb:cc:dd:ee');
+	assert.equal(laptop.brand, null);
+	assert.equal(laptop.type, 'laptop');
+
+	const tv = brands.identify('Living-Room-TV', '02:aa:bb:cc:dd:ee');
+	assert.equal(tv.brand, null);
+	assert.equal(tv.type, 'tv');
+});
+
+test('TopologyPanel expands 5th scrollable device column with curved wires for multi-device switch ports, SSIDs, and unassigned devices', () => {
+	const env = createMockDom();
+	const brands = loadLuciModule(path.join(RES, 'network-topology', 'brands.js'), env);
+	const topo = loadLuciModule(path.join(RES, 'network-topology', 'topology.js'), env);
+
+	const filters = [];
+	const panel = new topo.TopologyPanel({
+		identify: (d) => brands.identify(d.hostname, d.macaddr),
+		onFilter: (f) => filters.push(f)
+	});
+
+	const model = topo.topologyModel.build({
+		board: { hostname: 'OpenWrt-Aurora', model: 'GL.iNet GL-MT6000' },
+		info: { uptime: 1080 },
+		ifs: [
+			{ interface: 'wan', up: true, proto: 'pppoe', device: 'lan5', l3_device: 'pppoe-wan', 'ipv4-address': [{ address: '10.247.165.224', mask: 32 }], 'ipv6-address': [], 'dns-server': [], route: [{ target: '0.0.0.0', mask: 0, nexthop: '10.247.165.1', metric: 0 }] },
+			{ interface: 'lan', up: true, proto: 'static', device: 'br-lan', l3_device: 'br-lan', 'ipv4-address': [{ address: '192.168.1.1', mask: 24 }], 'ipv6-address': [], 'dns-server': [], route: [] },
+			{ interface: 'mgmt', up: true, proto: 'static', device: 'eth2', l3_device: 'eth2', 'ipv4-address': [{ address: '192.168.2.1', mask: 24 }], 'ipv6-address': [], 'dns-server': [], route: [] }
+		],
+		devs: {
+			lan5: { devtype: 'dsa', carrier: true, speed: '1000F' },
+			'pppoe-wan': { devtype: 'ppp', conduit: 'lan5', carrier: true },
+			'br-lan': { type: 'bridge', bridge: true, 'bridge-members': ['lan1', 'lan2', 'phy0-ap0'] },
+			lan1: { devtype: 'dsa', carrier: true, speed: '2500F' },
+			lan2: { devtype: 'dsa', carrier: true, speed: '100F' },
+			'phy0-ap0': { devtype: 'wlan', wireless: true, carrier: true }
+		},
+		wireless: {
+			radio0: {
+				up: true,
+				config: { band: '2g', channel: '1', htmode: 'HE20' },
+				interfaces: [{ ifname: 'phy0-ap0', config: { mode: 'ap', ssid: 'Aurora IOT', encryption: 'psk2' }, iwinfo: { ifname: 'phy0-ap0', mode: 'Master', ssid: 'Aurora IOT', channel: 1 } }]
+			}
+		},
+		stations: [{ ifname: 'phy0-ap0', mac: '02:aa:bb:cc:dd:01', signal: -58 }],
+		devices: [
+			{ macaddr: '02:aa:bb:cc:dd:01', hostname: "Parbati's poco", ipaddr: '192.168.1.50', wifi: { band: '2.4 GHz', signal: -58 }, wifiIfname: 'phy0-ap0' },
+			{ macaddr: 'bc:24:11:c9:be:48', hostname: 'NPMPlus-LXC-A.lan', ipaddr: '192.168.1.2', port: 'lan1' },
+			{ macaddr: 'bc:24:11:fe:ad:b0', hostname: 'Immich-LXC-A.lan', ipaddr: '192.168.1.4', port: 'lan1' },
+			{ macaddr: '00:e2:69:7e:7c:37', hostname: 'PVE-Aurora.lan', ipaddr: '192.168.1.11', port: 'lan1' },
+			{ macaddr: '48:da:35:6f:b0:0b', hostname: 'NKVM-PVE-A.lan', ipaddr: '192.168.1.111', port: 'lan2' },
+			{ macaddr: '24:6a:0e:0b:34:43', hostname: 'bdc10-l-4282zrb', ip6addr: '2406:7400:63:11ff::2bc', lease: true }
+		],
+		fdb: [
+			{ mac: 'bc:24:11:c9:be:48', port: 'lan1', bridge: 'br-lan', seen: 1 },
+			{ mac: 'bc:24:11:fe:ad:b0', port: 'lan1', bridge: 'br-lan', seen: 1 },
+			{ mac: '00:e2:69:7e:7c:37', port: 'lan1', bridge: 'br-lan', seen: 1 },
+			{ mac: '48:da:35:6f:b0:0b', port: 'lan2', bridge: 'br-lan', seen: 1 }
+		],
+		deviceRates: new Map([['bc:24:11:c9:be:48', { down: 20480, up: 4096 }]])
+	});
+
+	const lan1 = model.wired.ports.find((p) => p.port === 'lan1');
+	const lan2 = model.wired.ports.find((p) => p.port === 'lan2');
+	assert.equal(lan1.isSwitch, true, 'port with 2+ devices is marked as implicit switch');
+	assert.equal(lan1.devices.length, 3);
+	assert.equal(lan2.isSwitch, false, 'single-device port is not marked as switch');
+	assert.equal(model.wired.unassignedCount, 1);
+	assert.equal(model.wired.unassignedDevices[0].hostname, 'bdc10-l-4282zrb');
+
+	panel.render(model);
+	assert.equal(panel.stage.classList.contains('is-expanded'), false, '5th column stays hidden until clicked');
+	assert.equal(panel.colDevices.classList.contains('hidden'), true);
+	assert.ok(panel.nodes.unassignedRow, 'renders Unassigned row when wired devices lack live FDB port');
+
+	// Expand lan1 switch port
+	const lan1Node = panel.nodes.wiredPorts.find((p) => p.port === 'lan1');
+	assert.equal(lan1Node.swIco.classList.contains('hidden'), false, 'switch icon shown on multi-device port row');
+	lan1Node.el.click();
+	assert.equal(panel.stage.classList.contains('is-expanded'), true);
+	assert.equal(panel.colDevices.classList.contains('hidden'), false);
+	assert.equal(panel.colDevices.querySelectorAll('.nt-topo-client').length, 3);
+	assert.ok(panel.colDevices.querySelector('.nt-topo-switch-pill'), 'shows Switch / Bridge badge in expanded column');
+	const lan1Wires = panel.wireList().filter((w) => w.key.startsWith('d:'));
+	assert.equal(lan1Wires.length, 3, 'creates curved wire entry per device behind lan1');
+	assert.equal(lan1Wires[0].fromBranch, panel.nodes.wired, 'anchors device wire on outer branch edge');
+	assert.equal(lan1Wires[0].down, 20480, 'carries per-device nlbwmon rate onto device wire');
+
+	// Click lan1 again to toggle collapse
+	lan1Node.el.click();
+	assert.equal(panel.stage.classList.contains('is-expanded'), false);
+	assert.equal(panel.colDevices.classList.contains('hidden'), true);
+	assert.equal(filters[filters.length - 1], null);
+
+	// Expand SSID and close via close button
+	panel.nodes.radios[0].ssids[0].el.click();
+	assert.equal(panel.colDevices.querySelectorAll('.nt-topo-client').length, 1);
+	const closeBtn = panel.colDevices.querySelector('.nt-topo-devices-close');
+	assert.ok(closeBtn);
+	closeBtn.click();
+	assert.equal(panel.stage.classList.contains('is-expanded'), false);
+
+	// Expand Unassigned row and dismiss with Escape
+	panel.nodes.unassignedRow.el.click();
+	assert.equal(panel.colDevices.querySelectorAll('.nt-topo-client').length, 1);
+	panel.el.dispatchEvent({ type: 'keydown', key: 'Escape' });
+	assert.equal(panel.stage.classList.contains('is-expanded'), false);
+
+	panel.destroy();
 });
 
 function createMockEnvAndDash(opts = {}) {

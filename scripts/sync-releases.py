@@ -159,9 +159,12 @@ def sync(config, apk, output):
         for target_arch in config["architectures"]:
             arch = target_arch if target_arch in package["assets"] else "noarch"
             if arch not in package["assets"]:
-                raise ValueError(f"{package['name']} has no APK for {target_arch}")
+                print(f"Skipping {package['name']} for {target_arch}: no matching release asset", flush=True)
+                continue
             destination = output / target_arch
             destinations.setdefault(arch, []).append(destination)
+        if not destinations:
+            raise ValueError(f"{package['name']} has no APK for any configured architecture")
 
         for arch, directories in destinations.items():
             with tempfile.TemporaryDirectory() as work:

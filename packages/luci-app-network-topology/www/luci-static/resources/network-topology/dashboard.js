@@ -26,13 +26,19 @@ const callUciGet = rpc.declare({ object: 'uci', method: 'get', params: ['config'
 const TYPE_LABEL = {
 	phone: 'Phone',
 	tablet: 'Tablet',
+	laptop: 'Laptop',
 	pc: 'Computer',
 	tv: 'TV',
+	projector: 'Projector',
 	speaker: 'Speaker',
 	game: 'Game console',
 	printer: 'Printer',
 	camera: 'Camera',
 	nas: 'Storage',
+	server: 'Server',
+	router: 'Router',
+	ap: 'Access point',
+	switch: 'Switch',
 	iot: 'Smart device'
 };
 const TYPE_GLYPH = { game: 'gamepad' };
@@ -149,26 +155,27 @@ function resolveMenuLinks() {
 	};
 }
 
-function deviceAvatar(d, id) {
+function deviceAvatar(d, id, compact) {
 	const h = topo.h, t = topo.t, esc = topo.esc, icon = topo.icon;
+	const sz = compact ? ' sm' : '';
 	const b = id.brand;
 	if (b) {
-		const cls = 'nt-avatar nt-avatar-brand' + (b.inv ? ' inv' : '');
+		const cls = 'nt-avatar' + sz + ' nt-avatar-brand' + (b.inv ? ' inv' : '');
 		const style = b.bg ? '--c:' + b.bg + (b.fg ? ';--f:' + b.fg : '') : (b.fg ? '--f:' + b.fg : null);
 		let inner;
 		if (b.p) inner = '<svg class="nt-logo" viewBox="0 0 24 24" aria-hidden="true"><path d="' + esc(b.p) + '"/></svg>';
-		else if (b.m) inner = '<b>' + esc(b.m) + '</b>';
+		else if (b.m) inner = '<b' + (Array.from(String(b.m)).length > 1 ? ' class="is-multi"' : '') + '>' + esc(b.m) + '</b>';
 		else inner = icon(TYPE_GLYPH[b.g] || b.g);
 		return h('span', { class: cls, style, title: b.n, html: inner });
 	}
 	if (id.type)
-		return h('span', { class: 'nt-avatar nt-type', title: t(TYPE_LABEL[id.type]), html: icon(TYPE_GLYPH[id.type] || id.type) });
+		return h('span', { class: 'nt-avatar' + sz + ' nt-type', title: t(TYPE_LABEL[id.type] || id.type), html: icon(TYPE_GLYPH[id.type] || id.type) });
 
 	const host = topo.cleanHostname(d.hostname);
 	const key = (d.macaddr || host || '').toLowerCase();
 	const color = PALETTE_VARS[AVATAR_COLORS[hashStr(key) % AVATAR_COLORS.length]];
 	const ch = host ? Array.from(host)[0] : null;
-	return h('span', { class: 'nt-avatar', style: '--c:' + color, html: ch ? esc(ch) : icon('laptop') });
+	return h('span', { class: 'nt-avatar' + sz, style: '--c:' + color, html: ch ? esc(ch) : icon('laptop') });
 }
 
 const fetchWireless = () => callLuciWireless().then(parseWireless).catch(() => callWireless().then(parseWireless));
@@ -379,6 +386,8 @@ function createController(initial, opts) {
 	/* ---- Topology Panel ---- */
 	const topoPanel = new topo.TopologyPanel({
 		urls,
+		renderAvatar: deviceAvatar,
+		identify: (d) => brands.identify(d.hostname, d.macaddr),
 		onFilter: (filter) => applyClientFilter(filter),
 		onNavigate: (key) => { if (urls[key]) window.location.assign(urls[key]); }
 	});
@@ -418,6 +427,7 @@ function createController(initial, opts) {
 			st.clientFilter = null;
 			st.scopeFilter = opt.id;
 			st.showAll = false;
+			topoPanel.setExpanded(null);
 			syncSegments();
 			paintClients();
 		});
@@ -452,6 +462,7 @@ function createController(initial, opts) {
 	filterChip.addEventListener('click', () => {
 		st.clientFilter = null;
 		st.showAll = false;
+		topoPanel.setExpanded(null);
 		syncSegments();
 		paintClients();
 	});
@@ -494,6 +505,10 @@ function createController(initial, opts) {
 			return st.wiredMacs ? st.wiredMacs.has(String(d.macaddr || '').toLowerCase()) : true;
 		}
 		if (f.type === 'port') return !!(f.port && !d.wifi && !d.gateway && d.port === f.port);
+		if (f.type === 'unassigned') {
+			if (d.wifi || d.gateway || d.port) return false;
+			return st.wiredMacs ? st.wiredMacs.has(String(d.macaddr || '').toLowerCase()) : true;
+		}
 		return true;
 	}
 
@@ -521,7 +536,10 @@ function createController(initial, opts) {
 
 	function applyClientFilter(filter) {
 		st.clientFilter = filter || null;
-		if (!filter) st.scopeFilter = 'all';
+		if (!filter) {
+			st.scopeFilter = 'all';
+			topoPanel.setExpanded(null);
+		}
 		st.showAll = false;
 		syncSegments();
 		paintClients();
@@ -582,6 +600,7 @@ function createController(initial, opts) {
 				st.searchQuery = '';
 				searchInput.value = '';
 				st.showAll = false;
+				topoPanel.setExpanded(null);
 				syncSegments();
 				paintClients();
 			});
@@ -664,7 +683,8 @@ function createController(initial, opts) {
 			switches: st.fdbSwitches,
 			routes: st.routes,
 			gateways: st.gateways,
-			devRates: st.topoRates
+			devRates: st.topoRates,
+			deviceRates: st.rateData ? st.rateData.rates : null
 		});
 		const macs = model.wired && Array.isArray(model.wired.macs) ? model.wired.macs : null;
 		const nextKey = macs ? macs.join(',') : '';
@@ -700,6 +720,7 @@ function createController(initial, opts) {
 		}
 		st.rateNext = rNow + (st.rateData ? st.rateData.interval : 60) * 1000;
 		paintDeviceRates();
+		if (topoPanel.expanded) paintTopology();
 	}
 
 	paintTopology();

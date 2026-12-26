@@ -10,6 +10,9 @@ The feed uses an architecture-only layout (`feed/<arch>/packages.adb`), so you d
 | --- | --- | --- |
 | `x86/64` | `x86_64` | [packages.adb](https://raw.githubusercontent.com/pradumnk-mahanta/openwrt-packages/main/feed/x86_64/packages.adb) |
 | `mediatek/filogic` | `aarch64_cortex-a53` | [packages.adb](https://raw.githubusercontent.com/pradumnk-mahanta/openwrt-packages/main/feed/aarch64_cortex-a53/packages.adb) |
+| `ramips/mt7621` | `mipsel_24kc` | [packages.adb](https://raw.githubusercontent.com/pradumnk-mahanta/openwrt-packages/main/feed/mipsel_24kc/packages.adb) |
+
+`luci-app-topologifi` and `pangolin-cli` are omitted from `mipsel_24kc` because their upstream releases do not publish builds for that architecture.
 
 ## Update package versions
 
