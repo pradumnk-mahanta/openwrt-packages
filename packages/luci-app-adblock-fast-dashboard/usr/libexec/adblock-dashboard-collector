@@ -1,0 +1,1250 @@
+#!/usr/bin/env ucode
+// In-memory streaming DNS query collector for LuCI Adblock Fast Dashboard.
+//
+// Runs under procd as a uloop + ubus daemon publishing `adblock_dashboard.collector`:
+//   - Streams `logread -f -e dnsmasq` via a uloop.task child process (zero polling churn).
+//   - Backfills once from `nice -n 19 /sbin/logread -e dnsmasq` when no checkpoint exists.
+//   - Saves a single RAM-only checkpoint to /tmp/run/adblock-dashboard/checkpoint.json on
+//     clean SIGTERM / EOF so service restarts and package upgrades keep session history.
+//   - Never performs periodic tmpfs dumps of the 10,000-row ring buffer.
+//   - Uses hysteresis pruning on bounded maps and TTL sweeps on pending-query maps.
+
+'use strict';
+
+import * as uloop from 'uloop';
+import { connect } from 'ubus';
+import { cursor } from 'uci';
+import { mkdir, popen, readfile, rename, stat, unlink, writefile } from 'fs';
+
+const RUN_DIR = '/tmp/run/adblock-dashboard';
+const CHECKPOINT_PATH = RUN_DIR + '/checkpoint.json';
+const CHECKPOINT_TMP = RUN_DIR + '/checkpoint.json.tmp';
+const CHECKPOINT_VER = 1;
+
+const MAX_ROWS = 10000;
+const MAX_PAGE_SIZE = 100;
+const MAX_TOP = 10;
+const MAX_CLIENTS_OUT = 100;
+
+const MAX_DOMAINS_HIGH = 6000;
+const MAX_DOMAINS_LOW = 4000;
+const MAX_CLIENTS_HIGH = 1024;
+const MAX_CLIENTS_LOW = 512;
+const MAX_BLOCKED_DOMAINS_HIGH = 4096;
+const MAX_BLOCKED_DOMAINS_LOW = 2048;
+
+const MAX_PENDING_EXTRA = 256;
+const MAX_PENDING_STD = 96;
+const PENDING_TTL_S = 10;
+const SWEEP_INTERVAL_MS = 5000;
+const CFG_REFRESH_S = 30;
+const BACKFILL_BATCH = 200;
+const MAX_ANSWERS = 3;
+
+// Strict musl POSIX ERE patterns only (no PCRE extensions or shorthand classes).
+const RE_EXTRA = /^([0-9]+)[ \t]+([0-9A-Fa-f:.%-]+)\/([0-9]+)(\/[A-Za-z0-9]+)?[ \t]+(.+)$/;
+const RE_QUERY = /^query\[([^\]]+)\][ \t]+([^ \t]+)[ \t]+from[ \t]+([0-9A-Fa-f:.%-]+)$/;
+const RE_FORWARDED = /^forwarded[ \t]+([^ \t]+)[ \t]+to[ \t]+([0-9A-Fa-f:.%#-]+)$/;
+const RE_ANSWER = /^(config|reply|cached-stale|cached-neg|cached|\/[^ \t]+)[ \t]+([^ \t]+)[ \t]+is[ \t]+(.+)$/;
+const RE_IPV4 = /^[0-9]{1,3}(\.[0-9]{1,3}){3}$/;
+const RE_IPV6 = /^[0-9a-fA-F:]+$/;
+const RE_ZONE = /%[^%]+$/;
+const RE_TRIM_DOTS = /^\.+|\.+$/g;
+const RE_TRIM_SLASH = /^\/+|\/+$/g;
+const RE_SPACES = /[ \t]+/;
+const RE_DOMAIN = /^[a-z0-9_.-]+$/;
+const RE_NODATA = /^NODATA(-IPv[46])?$/i;
+const RE_TOKEN_KV = /^(status|device|tag|ip|mac|domain|url|type|response|origin):(.+)$/;
+
+const MAX_FILE_BYTES = 262144;
+
+function now_mono() {
+	let c = clock(true);
+	return c ? c[0] : time();
+}
+
+function to_list(v) {
+	if (type(v) == 'array')
+		return v;
+	if (type(v) == 'string' && length(trim(v)) > 0)
+		return [ v ];
+	return [];
+}
+
+function norm_domain(v) {
+	if (type(v) != 'string')
+		return '';
+	return replace(lc(trim(v)), RE_TRIM_DOTS, '');
+}
+
+function norm_ip(v) {
+	if (type(v) != 'string')
+		return '';
+	let s = replace(lc(trim(v)), RE_ZONE, '');
+	if (substr(s, 0, 1) == '[' && substr(s, length(s) - 1, 1) == ']')
+		s = substr(s, 1, length(s) - 2);
+	if (match(s, RE_IPV4))
+		return s;
+	if (index(s, ':') >= 0 && match(s, RE_IPV6))
+		return s;
+	return '';
+}
+
+function canon_ip(v) {
+	let s = norm_ip(v);
+	if (!length(s) || index(s, ':') < 0)
+		return s;
+	let halves = split(s, '::');
+	if (length(halves) > 2)
+		return s;
+	let left = length(halves[0]) ? split(halves[0], ':') : [];
+	let right = (length(halves) == 2 && length(halves[1])) ? split(halves[1], ':') : [];
+	let missing = 8 - length(left) - length(right);
+	if (length(halves) == 2 && missing < 0)
+		return s;
+	if (length(halves) == 1 && length(left) != 8)
+		return s;
+	let parts = [];
+	for (let h in left)
+		push(parts, sprintf('%x', hex(h)));
+	if (length(halves) == 2) {
+		for (let i = 0; i < missing; i++)
+			push(parts, '0');
+	}
+	for (let h in right)
+		push(parts, sprintf('%x', hex(h)));
+	return join(':', parts);
+}
+
+function matches_allowlist(domain, allowlist) {
+	if (!length(domain) || !length(allowlist))
+		return false;
+	for (let entry in allowlist) {
+		if (!length(entry))
+			continue;
+		if (domain == entry)
+			return true;
+		let elen = length(entry);
+		if (length(domain) > elen + 1 && substr(domain, length(domain) - elen - 1) == '.' + entry)
+			return true;
+	}
+	return false;
+}
+
+function register_host_name(hosts, name, domain_suffix) {
+	let n = norm_domain(name);
+	if (!length(n))
+		return;
+	hosts[n] = true;
+	if (length(domain_suffix) && index(n, '.') < 0)
+		hosts[n + '.' + domain_suffix] = true;
+}
+
+function load_local_cfg() {
+	let allowlist = [];
+	let local_hosts = { localhost: true };
+	let local_domains = { local: true };
+	let dnsmasq_domain = 'lan';
+	let c = cursor();
+
+	if (c.load('adblock-fast')) {
+		let all = c.get_all('adblock-fast') ?? {};
+		for (let _, s in all) {
+			if (type(s) != 'object' || (s['.type'] != 'adblock-fast' && s['.type'] != 'adblock'))
+				continue;
+			let seen = {};
+			for (let raw in to_list(s.allowed_domain)) {
+				let d = norm_domain(raw);
+				if (length(d) && match(d, RE_DOMAIN) && !seen[d]) {
+					seen[d] = true;
+					push(allowlist, d);
+				}
+			}
+			sort(allowlist);
+			break;
+		}
+	}
+
+	if (c.load('dhcp')) {
+		let dom = norm_domain(c.get_first('dhcp', 'dnsmasq', 'domain'));
+		if (length(dom))
+			dnsmasq_domain = dom;
+		local_domains[dnsmasq_domain] = true;
+
+		let loc = c.get_first('dhcp', 'dnsmasq', 'local');
+		if (type(loc) == 'string') {
+			let ldom = norm_domain(replace(loc, RE_TRIM_SLASH, ''));
+			if (length(ldom))
+				local_domains[ldom] = true;
+		}
+
+		c.foreach('dhcp', 'host', (s) => {
+			if (type(s.name) == 'string' && length(trim(s.name)))
+				register_host_name(local_hosts, s.name, dnsmasq_domain);
+		});
+		c.foreach('dhcp', 'domain', (s) => {
+			if (type(s.name) == 'string' && length(trim(s.name)))
+				register_host_name(local_hosts, s.name, dnsmasq_domain);
+		});
+	}
+
+	let etc_hosts = readfile('/etc/hosts', MAX_FILE_BYTES);
+	if (type(etc_hosts) == 'string') {
+		for (let line in split(etc_hosts, '\n')) {
+			let tr = trim(line);
+			if (!length(tr) || substr(tr, 0, 1) == '#')
+				continue;
+			let parts = split(tr, RE_SPACES);
+			if (length(parts) < 2 || parts[0] == '0.0.0.0' || parts[0] == '::')
+				continue;
+			for (let i = 1; i < length(parts); i++) {
+				if (substr(parts[i], 0, 1) == '#')
+					break;
+				register_host_name(local_hosts, parts[i], dnsmasq_domain);
+			}
+		}
+	}
+
+	return {
+		allowlist,
+		allow_sig: join(',', allowlist),
+		local_hosts,
+		local_domains,
+		at: now_mono()
+	};
+}
+
+// Collector state (kept purely in RAM).
+let local_cfg = load_local_cfg();
+let allow_memo = {};
+let summary = { total: 0, allowed: 0, blocked: 0, rewritten: 0, allowlisted: 0 };
+let dom_map = {};
+let blk_map = {};
+let rew_map = {};
+let cli_map = {};
+let blocked_domains = {};
+
+// Fixed-capacity O(1) circular ring buffer of newest MAX_ROWS query events.
+let rows = [];
+let row_head = 0;
+let row_count = 0;
+let seq = 0;
+let updated_at = time();
+let detected_extra = false;
+let backfilling = false;
+let shutting_down = false;
+
+// Correlation tables (TTL-swept and size-capped).
+let pending_extra = {};
+let pending_std = [];
+let last_resolved_std = {};
+let last_cname_std = {};
+
+let logread_pid = null;
+let worker_task = null;
+let sweep_timer = null;
+
+function is_allowlisted(domain) {
+	if (!length(local_cfg.allowlist) || !length(domain))
+		return false;
+	if (exists(allow_memo, domain))
+		return allow_memo[domain];
+	let res = matches_allowlist(domain, local_cfg.allowlist);
+	if (length(allow_memo) > 8192)
+		allow_memo = {};
+	allow_memo[domain] = res;
+	return res;
+}
+
+function is_local_host(domain) {
+	if (!length(domain))
+		return false;
+	if (local_cfg.local_hosts[domain])
+		return true;
+	if (index(domain, '.') < 0)
+		return true;
+	for (let ldom in local_cfg.local_domains) {
+		let dlen = length(ldom);
+		if (domain == ldom || (length(domain) > dlen + 1 && substr(domain, length(domain) - dlen - 1) == '.' + ldom))
+			return true;
+	}
+	return false;
+}
+
+function prune_counter_map(m, high, low) {
+	if (length(m) <= high)
+		return;
+	let arr = [];
+	for (let k, v in m)
+		push(arr, [ k, v.count ?? v.total ?? 0, v.last_seen ?? 0 ]);
+	sort(arr, (a, b) => (a[1] - b[1]) || (a[2] - b[2]));
+	let drop = length(arr) - low;
+	for (let i = 0; i < drop; i++)
+		delete m[arr[i][0]];
+}
+
+function prune_seen_map(m, high, low) {
+	if (length(m) <= high)
+		return;
+	let arr = [];
+	for (let k, seen in m)
+		push(arr, [ k, seen ]);
+	sort(arr, (a, b) => a[1] - b[1]);
+	let drop = length(arr) - low;
+	for (let i = 0; i < drop; i++)
+		delete m[arr[i][0]];
+}
+
+function record_event(ev) {
+	if (!ev || !ev.status)
+		return;
+
+	let answers = ev.answers ?? [];
+	let resp = '';
+	if (ev.cname_target && length(answers) > 0) {
+		let vals = [];
+		for (let a in answers) {
+			if (a != ev.cname_target)
+				push(vals, a);
+		}
+		if (length(vals) > 0) {
+			resp = ev.cname_target + ' -> ' + join(', ', vals);
+			if ((ev.answer_count ?? 0) > MAX_ANSWERS)
+				resp += sprintf(' (+%d)', ev.answer_count - MAX_ANSWERS);
+		}
+	}
+	if (!length(resp) && length(answers) > 0) {
+		resp = join(', ', answers);
+		if ((ev.answer_count ?? 0) > MAX_ANSWERS)
+			resp += sprintf(' (+%d)', ev.answer_count - MAX_ANSWERS);
+	}
+	if (!length(resp) && ev.forwarded && length(ev.upstream))
+		resp = '-> ' + ev.upstream;
+
+	let allow = is_allowlisted(ev.domain);
+	let item = {
+		seq: ev.seq ?? (++seq),
+		ts: ev.ts ?? '',
+		client_ip: ev.ip ?? '',
+		domain: ev.domain ?? '',
+		qtype: ev.qtype ?? '',
+		response: resp,
+		origin: ev.origin ?? '',
+		status: ev.status,
+		allowlisted: allow
+	};
+
+	rows[row_head] = item;
+	row_head = (row_head + 1) % MAX_ROWS;
+	if (row_count < MAX_ROWS)
+		row_count++;
+
+	summary.total++;
+	if (item.status == 'blocked')
+		summary.blocked++;
+	else if (item.status == 'rewritten')
+		summary.rewritten++;
+	else
+		summary.allowed++;
+	if (allow)
+		summary.allowlisted++;
+
+	let seen = item.seq;
+	if (length(item.domain)) {
+		let d = dom_map[item.domain];
+		if (!d) {
+			d = { count: 0, allowed: 0, blocked: 0, rewritten: 0, last_seen: seen };
+			dom_map[item.domain] = d;
+		}
+		d.count++;
+		d[item.status]++;
+		d.last_seen = seen;
+		prune_counter_map(dom_map, MAX_DOMAINS_HIGH, MAX_DOMAINS_LOW);
+
+		if (item.status == 'blocked') {
+			let b = blk_map[item.domain];
+			if (!b) {
+				b = { count: 0, last_seen: seen };
+				blk_map[item.domain] = b;
+			}
+			b.count++;
+			b.last_seen = seen;
+			prune_counter_map(blk_map, MAX_DOMAINS_HIGH, MAX_DOMAINS_LOW);
+		}
+		else if (item.status == 'rewritten') {
+			let r = rew_map[item.domain];
+			if (!r) {
+				r = { count: 0, last_seen: seen };
+				rew_map[item.domain] = r;
+			}
+			r.count++;
+			r.last_seen = seen;
+			prune_counter_map(rew_map, MAX_DOMAINS_HIGH, MAX_DOMAINS_LOW);
+		}
+	}
+
+	let cip = item.client_ip;
+	if (length(cip)) {
+		let ck = canon_ip(cip);
+		let c = cli_map[ck];
+		if (!c) {
+			c = { ip: cip, total: 0, allowed: 0, blocked: 0, rewritten: 0, last_seen: seen };
+			cli_map[ck] = c;
+		}
+		c.total++;
+		c[item.status]++;
+		c.last_seen = seen;
+		prune_counter_map(cli_map, MAX_CLIENTS_HIGH, MAX_CLIENTS_LOW);
+	}
+
+	updated_at = time();
+}
+
+function flush_ev(ev) {
+	if (!ev)
+		return;
+	if (ev.status)
+		record_event(ev);
+	else if (ev.forwarded) {
+		ev.status = 'allowed';
+		ev.origin = 'forwarded';
+		record_event(ev);
+	}
+}
+
+function append_response(ev, piece) {
+	if (!length(piece))
+		return;
+	if (!ev.answers)
+		ev.answers = [];
+	for (let existing in ev.answers) {
+		if (existing == piece)
+			return;
+	}
+	if (length(ev.answers) < MAX_ANSWERS)
+		push(ev.answers, piece);
+	ev.answer_count = (ev.answer_count ?? 0) + 1;
+}
+
+function classify_answer(ev, kind, domain, answer) {
+	let is_cname = (answer == '<CNAME>');
+	let is_nodata = match(answer, RE_NODATA) != null;
+	let is_nx = (uc(answer) == 'NXDOMAIN');
+	let is_refused = (uc(answer) == 'REFUSED');
+	let is_sink = (answer == '0.0.0.0' || answer == '::');
+	let clean_ans = is_cname ? 'CNAME' : answer;
+	let seen = ++seq;
+
+	if (index(kind, '/') == 0) {
+		if (index(kind, 'adblock-fast') >= 0) {
+			ev.status = 'blocked';
+			ev.origin = 'addnhosts';
+			blocked_domains[domain] = seen;
+			prune_seen_map(blocked_domains, MAX_BLOCKED_DOMAINS_HIGH, MAX_BLOCKED_DOMAINS_LOW);
+			append_response(ev, clean_ans);
+			return;
+		}
+		if (is_sink || is_nx || is_refused) {
+			ev.status = 'blocked';
+			ev.origin = 'hosts';
+			blocked_domains[domain] = seen;
+			prune_seen_map(blocked_domains, MAX_BLOCKED_DOMAINS_HIGH, MAX_BLOCKED_DOMAINS_LOW);
+			append_response(ev, clean_ans);
+			return;
+		}
+		if (index(kind, '/tmp/hosts/dhcp') == 0 || index(kind, '/tmp/hosts/odhcpd') == 0) {
+			ev.status = 'allowed';
+			ev.origin = 'dhcp';
+			append_response(ev, clean_ans);
+			return;
+		}
+		if (kind == '/etc/hosts' || is_local_host(domain)) {
+			ev.status = 'allowed';
+			ev.origin = (kind == '/etc/hosts') ? 'hosts' : 'local';
+			append_response(ev, clean_ans);
+			return;
+		}
+		ev.status = 'rewritten';
+		ev.origin = 'hosts';
+		append_response(ev, clean_ans);
+		return;
+	}
+
+	if (kind == 'config') {
+		if (is_nx || is_refused || is_sink) {
+			ev.status = 'blocked';
+			ev.origin = 'config';
+			blocked_domains[domain] = seen;
+			prune_seen_map(blocked_domains, MAX_BLOCKED_DOMAINS_HIGH, MAX_BLOCKED_DOMAINS_LOW);
+			append_response(ev, clean_ans);
+			return;
+		}
+		if (is_nodata || is_cname) {
+			ev.status = 'rewritten';
+			ev.origin = 'config';
+			append_response(ev, clean_ans);
+			return;
+		}
+		if (is_local_host(domain)) {
+			ev.status = 'allowed';
+			ev.origin = 'local';
+			append_response(ev, clean_ans);
+			return;
+		}
+		ev.status = 'rewritten';
+		ev.origin = 'config';
+		append_response(ev, clean_ans);
+		return;
+	}
+
+	if (kind == 'cached' || kind == 'cached-stale' || kind == 'cached-neg') {
+		if (is_sink) {
+			ev.status = 'blocked';
+			ev.origin = 'cached';
+			blocked_domains[domain] = seen;
+			prune_seen_map(blocked_domains, MAX_BLOCKED_DOMAINS_HIGH, MAX_BLOCKED_DOMAINS_LOW);
+			append_response(ev, clean_ans);
+			return;
+		}
+		if (is_nx && blocked_domains[domain]) {
+			ev.status = 'blocked';
+			ev.origin = 'cached';
+			append_response(ev, clean_ans);
+			return;
+		}
+		ev.status = 'allowed';
+		ev.origin = 'cached';
+		append_response(ev, is_nx ? 'NXDOMAIN (cached)' : clean_ans);
+		return;
+	}
+
+	if (is_sink) {
+		ev.status = 'blocked';
+		ev.origin = 'reply';
+		blocked_domains[domain] = seen;
+		prune_seen_map(blocked_domains, MAX_BLOCKED_DOMAINS_HIGH, MAX_BLOCKED_DOMAINS_LOW);
+		append_response(ev, clean_ans);
+		return;
+	}
+	if (is_nx || is_refused) {
+		if (ev.forwarded) {
+			if (ev.status != 'rewritten') {
+				ev.status = 'allowed';
+				ev.origin = 'upstream';
+			}
+			append_response(ev, answer + ' (upstream)');
+		}
+		else {
+			ev.status = 'blocked';
+			ev.origin = 'reply';
+			blocked_domains[domain] = seen;
+			prune_seen_map(blocked_domains, MAX_BLOCKED_DOMAINS_HIGH, MAX_BLOCKED_DOMAINS_LOW);
+			append_response(ev, answer);
+		}
+		return;
+	}
+	if (ev.status != 'rewritten' && ev.status != 'blocked') {
+		ev.status = 'allowed';
+		ev.origin = ev.forwarded ? 'upstream' : 'reply';
+	}
+	append_response(ev, clean_ans);
+}
+
+function parse_log_prefix(line) {
+	let br = index(line, ']: ');
+	if (br < 0 || index(line, 'dnsmasq') < 0)
+		return null;
+	let lb = rindex(substr(line, 0, br), '[');
+	if (lb < 0)
+		return null;
+	let pid = substr(line, lb + 1, br - lb - 1);
+	let msg = trim(substr(line, br + 3));
+	let colon = index(line, ':');
+	let ts = (colon >= 2 && colon < lb && colon + 6 <= length(line)) ? substr(line, colon - 2, 8) : '';
+	return [ ts, pid, msg ];
+}
+
+function find_pending_std(pid, domain) {
+	for (let i = length(pending_std) - 1; i >= 0; i--) {
+		let p = pending_std[i];
+		if (p.pid != pid || p.status != null)
+			continue;
+		if (p.domain == domain || p.target == domain)
+			return i;
+	}
+	return -1;
+}
+
+function process_line(line) {
+	let pf = parse_log_prefix(line);
+	if (!pf)
+		return;
+	let ts = pf[0];
+	let pid = pf[1];
+	let msg = pf[2];
+
+	let has_q = (index(msg, 'query[') >= 0);
+	let has_fwd = (!has_q && index(msg, 'forwarded ') >= 0);
+	let has_ans = (!has_q && !has_fwd && index(msg, ' is ') >= 0);
+	if (!has_q && !has_fwd && !has_ans)
+		return;
+
+	let mono = now_mono();
+	let c0 = length(msg) ? ord(msg, 0) : 0;
+	let me = (c0 >= 48 && c0 <= 57) ? match(msg, RE_EXTRA) : null;
+	if (me) {
+		detected_extra = true;
+		let key = pid + ':' + me[1];
+		let client_ip = me[2];
+		let rest = me[5];
+
+		if (has_q) {
+			let mq = match(rest, RE_QUERY);
+			if (mq) {
+				if (pending_extra[key])
+					flush_ev(pending_extra[key]);
+				if (length(pending_extra) >= MAX_PENDING_EXTRA) {
+					let oldest_k = null;
+					let oldest_t = 2147483647;
+					for (let k, v in pending_extra) {
+						if ((v.at ?? 0) < oldest_t) {
+							oldest_t = v.at ?? 0;
+							oldest_k = k;
+						}
+					}
+					if (oldest_k != null) {
+						flush_ev(pending_extra[oldest_k]);
+						delete pending_extra[oldest_k];
+					}
+				}
+				pending_extra[key] = {
+					seq: ++seq,
+					at: mono,
+					ts,
+					pid,
+					serial: me[1],
+					qtype: mq[1],
+					domain: norm_domain(mq[2]),
+					ip: length(client_ip) ? client_ip : mq[3],
+					forwarded: false,
+					upstream: '',
+					answers: [],
+					answer_count: 0,
+					target: '',
+					cname_target: '',
+					awaiting_cname: false,
+					status: null,
+					origin: ''
+				};
+			}
+			return;
+		}
+
+		let ev = pending_extra[key];
+		if (!ev)
+			return;
+		ev.at = mono;
+
+		if (has_fwd) {
+			let mf = match(rest, RE_FORWARDED);
+			if (mf) {
+				ev.forwarded = true;
+				ev.upstream = mf[2];
+			}
+			return;
+		}
+
+		let ma = match(rest, RE_ANSWER);
+		if (ma) {
+			let kind = ma[1];
+			let adom = norm_domain(ma[2]);
+			let aval = trim(ma[3]);
+			if (aval == '<CNAME>') {
+				ev.awaiting_cname = true;
+				if (ev.status == null && kind == 'config') {
+					ev.status = 'rewritten';
+					ev.origin = 'config';
+				}
+				return;
+			}
+			if (ev.awaiting_cname && adom != ev.domain && !length(ev.cname_target)) {
+				ev.cname_target = adom;
+				ev.target = adom;
+				ev.awaiting_cname = false;
+			}
+			else if (!length(ev.cname_target) && adom == ev.domain && !match(aval, RE_IPV4) && index(aval, ':') < 0 && uc(aval) != 'NXDOMAIN' && uc(aval) != 'REFUSED' && !match(aval, RE_NODATA)) {
+				ev.cname_target = aval;
+				ev.target = norm_domain(aval);
+			}
+			classify_answer(ev, kind, ev.domain, aval);
+		}
+		return;
+	}
+
+	if (has_q) {
+		let mq = match(msg, RE_QUERY);
+		if (mq) {
+			let qev = {
+				seq: ++seq,
+				at: mono,
+				ts,
+				pid,
+				qtype: mq[1],
+				domain: norm_domain(mq[2]),
+				ip: mq[3],
+				forwarded: false,
+				upstream: '',
+				answers: [],
+				answer_count: 0,
+				target: '',
+				cname_target: '',
+				awaiting_cname: false,
+				status: null,
+				origin: ''
+			};
+			push(pending_std, qev);
+			if (length(pending_std) > MAX_PENDING_STD)
+				flush_ev(shift(pending_std));
+		}
+		return;
+	}
+
+	if (has_fwd) {
+		let mf = match(msg, RE_FORWARDED);
+		if (mf) {
+			let fdom = norm_domain(mf[1]);
+			let idx = find_pending_std(pid, fdom);
+			if (idx >= 0) {
+				pending_std[idx].forwarded = true;
+				pending_std[idx].upstream = mf[2];
+				pending_std[idx].at = mono;
+			}
+		}
+		return;
+	}
+
+	let ma = match(msg, RE_ANSWER);
+	if (ma) {
+		let kind = ma[1];
+		let adom = norm_domain(ma[2]);
+		let aval = trim(ma[3]);
+
+		let cev = last_cname_std[pid];
+		if (cev && cev.awaiting_cname && aval != '<CNAME>') {
+			if (adom != cev.domain && !length(cev.cname_target)) {
+				cev.cname_target = adom;
+				cev.target = adom;
+			}
+			cev.awaiting_cname = false;
+			cev.at = mono;
+			classify_answer(cev, kind, cev.domain, aval);
+			last_resolved_std[pid] = { ev: cev, domain: cev.domain, target: cev.target, at: mono };
+			return;
+		}
+
+		let idx = find_pending_std(pid, adom);
+		if (idx >= 0) {
+			let ev = pending_std[idx];
+			ev.at = mono;
+			if (aval == '<CNAME>') {
+				ev.awaiting_cname = true;
+				last_cname_std[pid] = ev;
+				if (ev.status == null && kind == 'config') {
+					ev.status = 'rewritten';
+					ev.origin = 'config';
+				}
+				return;
+			}
+			if (adom == ev.domain && !match(aval, RE_IPV4) && index(aval, ':') < 0 && uc(aval) != 'NXDOMAIN' && uc(aval) != 'REFUSED' && !match(aval, RE_NODATA)) {
+				ev.cname_target = aval;
+				ev.target = norm_domain(aval);
+			}
+			classify_answer(ev, kind, ev.domain, aval);
+			last_resolved_std[pid] = { ev, domain: ev.domain, target: ev.target, at: mono };
+			return;
+		}
+
+		let last = last_resolved_std[pid];
+		if (last && (last.domain == adom || (length(last.target) && last.target == adom)) && aval != '<CNAME>') {
+			if (!length(last.ev.cname_target) && adom != last.domain)
+				last.ev.cname_target = adom;
+			last.at = mono;
+			classify_answer(last.ev, kind, last.domain, aval);
+		}
+	}
+}
+
+function sweep_pending(flush_all) {
+	let mono = now_mono();
+	let next_std = [];
+	for (let ev in pending_std) {
+		if (flush_all || mono - (ev.at ?? mono) >= PENDING_TTL_S)
+			flush_ev(ev);
+		else
+			push(next_std, ev);
+	}
+	pending_std = next_std;
+
+	let drop_extra = [];
+	for (let k, ev in pending_extra) {
+		if (flush_all || mono - (ev.at ?? mono) >= PENDING_TTL_S) {
+			flush_ev(ev);
+			push(drop_extra, k);
+		}
+	}
+	for (let k in drop_extra)
+		delete pending_extra[k];
+
+	let drop_last = [];
+	for (let pid, l in last_resolved_std) {
+		if (flush_all || mono - (l.at ?? mono) >= PENDING_TTL_S)
+			push(drop_last, pid);
+	}
+	for (let pid in drop_last) {
+		delete last_resolved_std[pid];
+		delete last_cname_std[pid];
+	}
+
+	if (mono - local_cfg.at >= CFG_REFRESH_S) {
+		let fresh = load_local_cfg();
+		if (fresh.allow_sig !== local_cfg.allow_sig)
+			allow_memo = {};
+		local_cfg = fresh;
+	}
+}
+
+function collect_rows_ordered() {
+	let out = [];
+	for (let i = row_count - 1; i >= 0; i--) {
+		let idx = (row_head - 1 - i + MAX_ROWS) % MAX_ROWS;
+		if (rows[idx])
+			push(out, rows[idx]);
+	}
+	return out;
+}
+
+function save_checkpoint() {
+	sweep_pending(true);
+	mkdir(RUN_DIR, 0o755);
+	let payload = sprintf('%J', {
+		version: CHECKPOINT_VER,
+		saved_at: time(),
+		seq,
+		detected_extra,
+		summary,
+		dom_map,
+		blk_map,
+		rew_map,
+		cli_map,
+		rows: collect_rows_ordered()
+	});
+	if (writefile(CHECKPOINT_TMP, payload) != null)
+		rename(CHECKPOINT_TMP, CHECKPOINT_PATH);
+	else
+		unlink(CHECKPOINT_TMP);
+}
+
+function load_checkpoint() {
+	let raw = readfile(CHECKPOINT_PATH);
+	if (type(raw) != 'string' || !length(raw))
+		return false;
+	let parsed = null;
+	try {
+		parsed = json(raw);
+	}
+	catch (e) {
+		unlink(CHECKPOINT_PATH);
+		return false;
+	}
+	if (type(parsed) != 'object' || parsed.version != CHECKPOINT_VER || type(parsed.summary) != 'object') {
+		unlink(CHECKPOINT_PATH);
+		return false;
+	}
+
+	seq = (type(parsed.seq) == 'int') ? parsed.seq : 0;
+	detected_extra = !!parsed.detected_extra;
+	summary = {
+		total: parsed.summary.total ?? 0,
+		allowed: parsed.summary.allowed ?? 0,
+		blocked: parsed.summary.blocked ?? 0,
+		rewritten: parsed.summary.rewritten ?? 0,
+		allowlisted: parsed.summary.allowlisted ?? 0
+	};
+	dom_map = (type(parsed.dom_map) == 'object') ? parsed.dom_map : {};
+	blk_map = (type(parsed.blk_map) == 'object') ? parsed.blk_map : {};
+	rew_map = (type(parsed.rew_map) == 'object') ? parsed.rew_map : {};
+	cli_map = (type(parsed.cli_map) == 'object') ? parsed.cli_map : {};
+
+	rows = [];
+	row_head = 0;
+	row_count = 0;
+	for (let r in (type(parsed.rows) == 'array' ? parsed.rows : [])) {
+		if (type(r) != 'object')
+			continue;
+		rows[row_head] = r;
+		row_head = (row_head + 1) % MAX_ROWS;
+		if (row_count < MAX_ROWS)
+			row_count++;
+	}
+	updated_at = parsed.saved_at ?? time();
+	unlink(CHECKPOINT_PATH);
+	return true;
+}
+
+function kill_logread_child() {
+	if (logread_pid == null || logread_pid <= 0)
+		return;
+	let pid = int(logread_pid);
+	logread_pid = null;
+	if (pid <= 0)
+		return;
+	let kbin = stat('/bin/kill') ? '/bin/kill' : (stat('/usr/bin/kill') ? '/usr/bin/kill' : null);
+	if (kbin)
+		system([ kbin, '-TERM', '' + pid ]);
+}
+
+function build_top() {
+	let top_q = [];
+	for (let d, v in dom_map)
+		push(top_q, { domain: d, count: v.count ?? 0, allowed: v.allowed ?? 0, blocked: v.blocked ?? 0, rewritten: v.rewritten ?? 0, allowlisted: is_allowlisted(d) });
+	sort(top_q, (a, b) => (b.count - a.count) || (a.domain < b.domain ? -1 : (a.domain > b.domain ? 1 : 0)));
+	top_q = slice(top_q, 0, MAX_TOP);
+
+	let top_b = [];
+	for (let d, v in blk_map)
+		push(top_b, { domain: d, count: v.count ?? 0, allowlisted: is_allowlisted(d) });
+	sort(top_b, (a, b) => (b.count - a.count) || (a.domain < b.domain ? -1 : (a.domain > b.domain ? 1 : 0)));
+	top_b = slice(top_b, 0, MAX_TOP);
+
+	let top_r = [];
+	for (let d, v in rew_map)
+		push(top_r, { domain: d, count: v.count ?? 0, allowlisted: is_allowlisted(d) });
+	sort(top_r, (a, b) => (b.count - a.count) || (a.domain < b.domain ? -1 : (a.domain > b.domain ? 1 : 0)));
+	top_r = slice(top_r, 0, MAX_TOP);
+
+	let clients = [];
+	for (let _, v in cli_map)
+		push(clients, { ip: v.ip, total: v.total ?? 0, allowed: v.allowed ?? 0, blocked: v.blocked ?? 0, rewritten: v.rewritten ?? 0 });
+	sort(clients, (a, b) => (b.total - a.total) || (a.ip < b.ip ? -1 : (a.ip > b.ip ? 1 : 0)));
+	clients = slice(clients, 0, MAX_CLIENTS_OUT);
+
+	return { queries: top_q, blocked: top_b, rewritten: top_r, clients };
+}
+
+function row_matches_token(row, token, match_ip_set) {
+	let m = match(token, RE_TOKEN_KV);
+	if (m) {
+		let k = m[1];
+		let v = m[2];
+		if (k == 'status') {
+			if (v == 'allowlisted' || v == 'allow-listed')
+				return row.allowlisted;
+			return lc(row.status) == v;
+		}
+		if (k == 'ip')
+			return index(lc(row.client_ip), v) >= 0 || index(lc(row.response), v) >= 0;
+		if (k == 'domain' || k == 'url')
+			return index(lc(row.domain), v) >= 0;
+		if (k == 'type')
+			return lc(row.qtype) == v;
+		if (k == 'response')
+			return index(lc(row.response), v) >= 0;
+		if (k == 'origin')
+			return index(lc(row.origin), v) >= 0;
+		if (k == 'device' || k == 'tag' || k == 'mac')
+			return !!match_ip_set[canon_ip(row.client_ip)];
+	}
+
+	if (match_ip_set[canon_ip(row.client_ip)])
+		return true;
+	if (index(lc(row.client_ip), token) >= 0)
+		return true;
+	if (index(lc(row.domain), token) >= 0)
+		return true;
+	if (index(lc(row.qtype), token) >= 0)
+		return true;
+	if (index(lc(row.response), token) >= 0)
+		return true;
+	if (index(lc(row.origin), token) >= 0)
+		return true;
+	if (index(lc(row.status), token) >= 0)
+		return true;
+	if (index(lc(row.ts), token) >= 0)
+		return true;
+	if (row.allowlisted && index('allowlisted', token) >= 0)
+		return true;
+	return false;
+}
+
+const ubus_methods = {
+	stats: {
+		call: function() {
+			return {
+				total: summary.total,
+				allowed: summary.allowed,
+				rewritten: summary.rewritten,
+				blocked: summary.blocked,
+				allowlisted: summary.allowlisted,
+				logqueries: detected_extra ? 'extra' : (summary.total > 0 ? 'standard' : 'unknown'),
+				source: backfilling ? 'backfilling' : 'collector',
+				rows_buffered: row_count,
+				domains_tracked: length(dom_map),
+				updated_at
+			};
+		}
+	},
+
+	query: {
+		args: {
+			page: 1,
+			page_size: 100,
+			search: '',
+			status: 'all',
+			domain: '',
+			allowlist: 'all',
+			filter_ips: [],
+			use_filter_ips: false,
+			token_ips: {}
+		},
+		call: function(req) {
+			let args = req.args ?? {};
+			let page_size = (type(args.page_size) == 'int') ? args.page_size : MAX_PAGE_SIZE;
+			if (page_size < 1 || page_size > MAX_PAGE_SIZE)
+				page_size = MAX_PAGE_SIZE;
+			let page = (type(args.page) == 'int' && args.page >= 1) ? args.page : 1;
+			let status = (type(args.status) == 'string') ? lc(trim(args.status)) : 'all';
+			let domain = (type(args.domain) == 'string') ? norm_domain(args.domain) : '';
+			let allowlist = (type(args.allowlist) == 'string') ? lc(trim(args.allowlist)) : 'all';
+			let search = (type(args.search) == 'string') ? lc(trim(args.search)) : '';
+			let tokens = length(search) ? filter(split(search, RE_SPACES), (t) => length(t) > 0) : [];
+			let use_fips = !!args.use_filter_ips;
+			let fip_set = {};
+			if (use_fips) {
+				for (let ip in to_list(args.filter_ips))
+					fip_set[canon_ip(ip)] = true;
+			}
+			let token_ips = (type(args.token_ips) == 'object') ? args.token_ips : {};
+
+			let has_filter = (status != 'all' && status != '') || length(domain) > 0 ||
+				(allowlist == 'only' || allowlist == 'exclude') || use_fips || length(tokens) > 0;
+
+			let total_filtered = 0;
+			let page_rows = [];
+
+			if (!has_filter) {
+				total_filtered = row_count;
+				let total_pages = max(1, int((total_filtered + page_size - 1) / page_size));
+				if (page > total_pages)
+					page = total_pages;
+				let start = (page - 1) * page_size;
+				let end = min(total_filtered, start + page_size);
+				for (let i = start; i < end; i++) {
+					let idx = (row_head - 1 - i + MAX_ROWS) % MAX_ROWS;
+					if (rows[idx])
+						push(page_rows, rows[idx]);
+				}
+				return {
+					summary,
+					top: build_top(),
+					source: backfilling ? 'backfilling' : 'collector',
+					logqueries: detected_extra ? 'extra' : (summary.total > 0 ? 'standard' : 'unknown'),
+					rows_buffered: row_count,
+					domains_tracked: length(dom_map),
+					updated_at,
+					total_filtered,
+					page,
+					page_size,
+					total_pages,
+					rows: page_rows
+				};
+			}
+
+			let matched = [];
+			let dlen = length(domain);
+			for (let i = 0; i < row_count; i++) {
+				let idx = (row_head - 1 - i + MAX_ROWS) % MAX_ROWS;
+				let row = rows[idx];
+				if (!row)
+					continue;
+				if (status != 'all' && status != '' && row.status != status)
+					continue;
+				if (use_fips && !fip_set[canon_ip(row.client_ip)])
+					continue;
+				if (dlen > 0 && row.domain != domain && !(length(row.domain) > dlen + 1 && substr(row.domain, length(row.domain) - dlen - 1) == '.' + domain))
+					continue;
+				if (allowlist == 'only' && !row.allowlisted)
+					continue;
+				if (allowlist == 'exclude' && row.allowlisted)
+					continue;
+
+				let ok = true;
+				for (let tok in tokens) {
+					let tip = (type(token_ips[tok]) == 'object') ? token_ips[tok] : {};
+					if (!row_matches_token(row, tok, tip)) {
+						ok = false;
+						break;
+					}
+				}
+				if (ok)
+					push(matched, row);
+			}
+
+			total_filtered = length(matched);
+			let total_pages = max(1, int((total_filtered + page_size - 1) / page_size));
+			if (page > total_pages)
+				page = total_pages;
+			let start = (page - 1) * page_size;
+			page_rows = slice(matched, start, start + page_size);
+
+			return {
+				summary,
+				top: build_top(),
+				source: backfilling ? 'backfilling' : 'collector',
+				logqueries: detected_extra ? 'extra' : (summary.total > 0 ? 'standard' : 'unknown'),
+				rows_buffered: row_count,
+				domains_tracked: length(dom_map),
+				updated_at,
+				total_filtered,
+				page,
+				page_size,
+				total_pages,
+				rows: page_rows
+			};
+		}
+	}
+};
+
+function start_stream(do_backfill) {
+	backfilling = !!do_backfill;
+
+	worker_task = uloop.task(
+		function(pipe) {
+			let bin = stat('/sbin/logread') ? '/sbin/logread' : (stat('/usr/sbin/logread') ? '/usr/sbin/logread' : null);
+			if (!bin) {
+				pipe.send({ eof: true, error: 'logread not found' });
+				return;
+			}
+
+			if (do_backfill) {
+				let nbin = stat('/usr/bin/nice') ? '/usr/bin/nice' : (stat('/bin/nice') ? '/bin/nice' : null);
+				let bcmd = nbin ? (nbin + ' -n 19 ' + bin + ' -e dnsmasq') : (bin + ' -e dnsmasq');
+				let bp = popen("sh -c 'echo $$; exec " + bcmd + "'", 'r');
+				if (bp) {
+					let pid_line = bp.read('line');
+					if (type(pid_line) == 'string') {
+						let bpid = int(trim(pid_line));
+						if (bpid > 0)
+							pipe.send({ pid: bpid });
+					}
+					let batch = [];
+					while (true) {
+						let line = bp.read('line');
+						if (type(line) != 'string' || !length(line))
+							break;
+						push(batch, line);
+						if (length(batch) >= BACKFILL_BATCH) {
+							pipe.send({ lines: batch, backfill: true });
+							batch = [];
+						}
+					}
+					if (length(batch) > 0)
+						pipe.send({ lines: batch, backfill: true });
+					bp.close();
+				}
+				pipe.send({ backfill_done: true });
+			}
+
+			let fp = popen("sh -c 'echo $$; exec " + bin + " -f -e dnsmasq'", 'r');
+			if (!fp) {
+				pipe.send({ eof: true, error: 'unable to spawn logread -f' });
+				return;
+			}
+			let fpid_line = fp.read('line');
+			if (type(fpid_line) == 'string') {
+				let fpid = int(trim(fpid_line));
+				if (fpid > 0)
+					pipe.send({ pid: fpid });
+			}
+			while (true) {
+				let line = fp.read('line');
+				if (type(line) != 'string' || !length(line))
+					break;
+				pipe.send({ lines: [ line ], backfill: false });
+			}
+			fp.close();
+			pipe.send({ eof: true });
+		},
+		function(msg) {
+			if (type(msg) != 'object')
+				return;
+			if (msg.pid != null) {
+				logread_pid = int(msg.pid);
+				return;
+			}
+			if (msg.backfill_done) {
+				backfilling = false;
+				sweep_pending(true);
+				return;
+			}
+			if (type(msg.lines) == 'array') {
+				for (let line in msg.lines)
+					process_line(line);
+			}
+			if (msg.eof && !shutting_down) {
+				kill_logread_child();
+				save_checkpoint();
+				uloop.end();
+				exit(1);
+			}
+		},
+		function() {
+			if (!shutting_down) {
+				kill_logread_child();
+				save_checkpoint();
+				uloop.end();
+				exit(1);
+			}
+		}
+	);
+}
+
+function handle_shutdown() {
+	if (shutting_down)
+		return;
+	shutting_down = true;
+	kill_logread_child();
+	if (worker_task && type(worker_task.kill) == 'function') {
+		try { worker_task.kill(); }
+		catch (e) {}
+	}
+	save_checkpoint();
+	uloop.end();
+	exit(0);
+}
+
+uloop.init();
+
+let had_checkpoint = load_checkpoint();
+let conn = connect();
+if (!conn) {
+	warn('adblock-dashboard-collector: unable to connect to ubus\n');
+	exit(1);
+}
+
+let obj = conn.publish('adblock_dashboard.collector', ubus_methods);
+if (!obj) {
+	warn('adblock-dashboard-collector: unable to publish ubus object\n');
+	exit(1);
+}
+
+uloop.signal('SIGTERM', handle_shutdown);
+uloop.signal('SIGINT', handle_shutdown);
+
+sweep_timer = uloop.timer(SWEEP_INTERVAL_MS, function() {
+	sweep_pending(false);
+	sweep_timer.set(SWEEP_INTERVAL_MS);
+});
+
+// If no valid checkpoint exists, run one nice -n 19 backfill pass before live streaming.
+start_stream(!had_checkpoint);
+uloop.run();

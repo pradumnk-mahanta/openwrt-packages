@@ -3,14 +3,15 @@
 //
 // ubus object luci.adblock_dashboard, loaded by rpcd-mod-ucode:
 //   status             - adblock-fast state, dnsmasq logqueries mode, RAM log_size, read-only allowed_domain list
-//   stats              - lightweight total counts for dashboard widgets (Allowed + Rewritten, Blocked)
-//   query              - cached, filtered, 100-row paginated query log + summary + top-N + devices + tags
+//   stats              - lightweight total counts (collector ubus first, bounded -l 12000 fallback)
+//   query              - 100-row paginated query log + summary + top-N + devices + tags
+//                        (collector ubus first with retroactive device/tag resolution; bounded fallback)
 //   tags               - custom device tag/label overrides from /etc/config/adblock-dashboard
 //   set_device_tags    - write isolated custom label/tags to /etc/config/adblock-dashboard
 //   delete_device_tags - delete custom label/tags section from /etc/config/adblock-dashboard
 //
 // Security boundaries:
-//   - Log source is strictly procd's in-memory ring buffer via fixed `/sbin/logread -e dnsmasq`.
+//   - Log source is strictly procd's in-memory ring buffer (via collector daemon or bounded fallback).
 //   - adblock-fast, dhcp, and system UCI configs are strictly read-only.
 //   - Writes are restricted exclusively to /etc/config/adblock-dashboard via uci cursor API.
 
@@ -18,7 +19,9 @@
 
 import { cursor } from 'uci';
 import { popen, readfile, stat, writefile } from 'fs';
+import { connect } from 'ubus';
 
+const COLLECTOR_OBJ = 'adblock_dashboard.collector';
 const TAG_CONFIG = 'adblock-dashboard';
 const TAG_CONFIG_PATH = '/etc/config/adblock-dashboard';
 const MAX_LOG_BYTES = 2097152;
@@ -58,7 +61,287 @@ const RE_NEIGH6 = /^([0-9A-Fa-f:]+)[ \t]+.*lladdr[ \t]+([0-9A-Fa-f:.-]+)/;
 
 let log_cache = null;
 let dev_cache = null;
+let ubus_conn = null;
 let tag_rev = 0;
+
+function get_ubus() {
+	if (!ubus_conn) {
+		try {
+			ubus_conn = connect();
+		}
+		catch (e) {
+			ubus_conn = null;
+		}
+	}
+	return ubus_conn;
+}
+
+function call_collector(method, args) {
+	let conn = get_ubus();
+	if (!conn)
+		return null;
+	let res = null;
+	try {
+		res = conn.call(COLLECTOR_OBJ, method, args ?? {});
+	}
+	catch (e) {
+		ubus_conn = null;
+		res = null;
+	}
+	return (type(res) == 'object') ? res : null;
+}
+
+function collect_device_filter_ips(ctx, device, tag) {
+	let out = [];
+	let seen = {};
+	let d_lc = lc(trim(device ?? ''));
+	let t_lc = lc(trim(tag ?? ''));
+
+	function add_ip(ip) {
+		let ck = canon_ip(ip);
+		if (length(ck) && !seen[ck]) {
+			seen[ck] = true;
+			push(out, ck);
+		}
+	}
+
+	for (let ck, entry in ctx.ip_map) {
+		let dev = resolve_device(entry.ip, ctx);
+		if (length(d_lc) && lc(dev.id) != d_lc && canon_ip(dev.ip) != canon_ip(d_lc) && lc(dev.ip) != d_lc)
+			continue;
+		if (length(t_lc)) {
+			let hit = false;
+			for (let t in dev.tags) {
+				if (lc(t) == t_lc) {
+					hit = true;
+					break;
+				}
+			}
+			if (!hit)
+				continue;
+		}
+		add_ip(entry.ip);
+	}
+
+	for (let rec in ctx.custom.list) {
+		let dev = resolve_device(length(rec.ip) ? rec.ip : rec.mac, ctx);
+		if (length(d_lc) && lc(dev.id) != d_lc && lc(rec.id) != d_lc && canon_ip(rec.ip) != canon_ip(d_lc))
+			continue;
+		if (length(t_lc)) {
+			let hit = false;
+			for (let t in dev.tags) {
+				if (lc(t) == t_lc) {
+					hit = true;
+					break;
+				}
+			}
+			if (!hit)
+				continue;
+		}
+		if (length(rec.ip))
+			add_ip(rec.ip);
+	}
+
+	return out;
+}
+
+function build_token_ips(ctx, search) {
+	let map = {};
+	let s = lc(trim(search ?? ''));
+	if (!length(s))
+		return map;
+	for (let tok in split(s, RE_SPACES)) {
+		if (!length(tok))
+			continue;
+		let m = match(tok, RE_TOKEN_KV);
+		let kind = m ? m[1] : '';
+		let val = m ? m[2] : tok;
+		if (length(kind) && kind != 'device' && kind != 'tag' && kind != 'mac')
+			continue;
+		let matched = {};
+		for (let ck, entry in ctx.ip_map) {
+			let dev = resolve_device(entry.ip, ctx);
+			let hit = false;
+			if (kind == 'mac')
+				hit = (index(lc(dev.mac), val) >= 0);
+			else if (kind == 'tag') {
+				for (let t in dev.tags) {
+					if (index(lc(t), val) >= 0) {
+						hit = true;
+						break;
+					}
+				}
+			}
+			else {
+				hit = (index(lc(dev.name), val) >= 0 || index(lc(dev.auto_name), val) >= 0 ||
+					index(lc(dev.mac), val) >= 0 || index(lc(dev.ip), val) >= 0);
+				if (!hit && !length(kind)) {
+					for (let t in dev.tags) {
+						if (index(lc(t), val) >= 0) {
+							hit = true;
+							break;
+						}
+					}
+				}
+			}
+			if (hit)
+				matched[ck] = true;
+		}
+		if (length(matched))
+			map[tok] = matched;
+	}
+	return map;
+}
+
+function merge_collector_response(col, cfg, ctx) {
+	let dev_memo = {};
+	let allow_memo = {};
+
+	function resolve_cached(ip) {
+		let d = dev_memo[ip];
+		if (!d) {
+			d = resolve_device(ip, ctx);
+			dev_memo[ip] = d;
+		}
+		return d;
+	}
+
+	function is_allow_cached(dom) {
+		if (!length(cfg.allowed_domain) || !length(dom))
+			return false;
+		if (exists(allow_memo, dom))
+			return allow_memo[dom];
+		let res = matches_allowlist(dom, cfg.allowed_domain);
+		allow_memo[dom] = res;
+		return res;
+	}
+
+	let rows_out = [];
+	for (let r in (type(col.rows) == 'array' ? col.rows : [])) {
+		let dev = resolve_cached(r.client_ip ?? '');
+		push(rows_out, {
+			ts: r.ts ?? '',
+			device: dev.name,
+			device_id: dev.id,
+			auto_name: dev.auto_name,
+			ip: dev.ip,
+			mac: dev.mac,
+			source: dev.source,
+			tags: dev.tags,
+			domain: r.domain ?? '',
+			qtype: r.qtype ?? '',
+			response: r.response ?? '',
+			origin: r.origin ?? '',
+			status: r.status ?? 'allowed',
+			allowlisted: is_allow_cached(r.domain ?? '')
+		});
+	}
+
+	// Merge IPv4 + IPv6 client counts belonging to the same physical MAC/device.
+	let cli_map = {};
+	let tag_map = {};
+	let col_clients = (type(col.top?.clients) == 'array') ? col.top.clients : [];
+	for (let c in col_clients) {
+		let dev = resolve_cached(c.ip ?? '');
+		let entry = cli_map[dev.id];
+		if (!entry) {
+			entry = {
+				id: dev.id,
+				name: dev.name,
+				auto_name: dev.auto_name,
+				ip: dev.ip,
+				mac: dev.mac,
+				source: dev.source,
+				tags: dev.tags,
+				total: 0,
+				allowed: 0,
+				blocked: 0,
+				rewritten: 0
+			};
+			cli_map[dev.id] = entry;
+		}
+		entry.total += (c.total ?? 0);
+		entry.allowed += (c.allowed ?? 0);
+		entry.blocked += (c.blocked ?? 0);
+		entry.rewritten += (c.rewritten ?? 0);
+	}
+
+	// Ensure saved-tag devices always appear so users can edit/remove them.
+	for (let rec in ctx.custom.list) {
+		if (!cli_map[rec.id]) {
+			let dev = resolve_cached(length(rec.ip) ? rec.ip : rec.mac);
+			cli_map[rec.id] = {
+				id: rec.id,
+				name: length(rec.label) ? rec.label : (length(dev.auto_name) ? dev.auto_name : rec.id),
+				auto_name: dev.auto_name,
+				ip: rec.ip,
+				mac: rec.mac,
+				source: length(rec.label) ? 'custom' : dev.source,
+				tags: rec.tags,
+				total: 0,
+				allowed: 0,
+				blocked: 0,
+				rewritten: 0
+			};
+		}
+	}
+
+	for (let _, c in cli_map) {
+		for (let t in c.tags) {
+			let tk = lc(t);
+			let te = tag_map[tk];
+			if (!te) {
+				te = { tag: t, count: 0, devices: 0 };
+				tag_map[tk] = te;
+			}
+			te.count += c.total;
+			te.devices++;
+		}
+	}
+
+	let all_devices = values(cli_map);
+	sort(all_devices, (a, b) => (b.total - a.total) || (lc(a.name) < lc(b.name) ? -1 : (lc(a.name) > lc(b.name) ? 1 : 0)));
+	let top_clients = slice(all_devices, 0, MAX_TOP);
+	let devices_out = slice(all_devices, 0, MAX_DEVICES);
+
+	let tags_out = values(tag_map);
+	sort(tags_out, (a, b) => (b.count - a.count) || (lc(a.tag) < lc(b.tag) ? -1 : (lc(a.tag) > lc(b.tag) ? 1 : 0)));
+
+	let lq = col.logqueries;
+	if (!length(lq) || lq == 'unknown')
+		lq = cfg.logqueries_cfg;
+
+	return {
+		summary: col.summary ?? { total: 0, allowed: 0, blocked: 0, rewritten: 0, allowlisted: 0 },
+		top: {
+			queries: (type(col.top?.queries) == 'array') ? col.top.queries : [],
+			blocked: (type(col.top?.blocked) == 'array') ? col.top.blocked : [],
+			rewritten: (type(col.top?.rewritten) == 'array') ? col.top.rewritten : [],
+			clients: top_clients
+		},
+		devices: devices_out,
+		tags: tags_out,
+		allowlist: cfg.allowed_domain,
+		meta: {
+			installed: cfg.installed,
+			enabled: cfg.enabled,
+			dns: cfg.dns,
+			logqueries: lq,
+			log_size: cfg.log_size,
+			log_ok: true,
+			source: col.source ?? 'collector',
+			rows_buffered: col.rows_buffered ?? 0,
+			domains_tracked: col.domains_tracked ?? 0,
+			truncated: (col.rows_buffered ?? 0) >= 10000,
+			updated_at: col.updated_at ?? time(),
+			total_filtered: col.total_filtered ?? 0,
+			page: col.page ?? 1,
+			page_size: col.page_size ?? MAX_PAGE_SIZE,
+			total_pages: col.total_pages ?? 1
+		},
+		rows: rows_out
+	};
+}
 
 function now_sec() {
 	let c = clock(true);
@@ -1540,21 +1823,41 @@ const methods = {
 		call: function() {
 			let cfg = load_adblock_config();
 			let log_ok = (stat('/sbin/logread') != null || stat('/usr/sbin/logread') != null);
+			let col = call_collector('stats', {});
 			return {
 				installed: cfg.installed,
 				enabled: cfg.enabled,
 				dns: cfg.dns,
-				logqueries: cfg.logqueries_cfg,
+				logqueries: (col && col.logqueries && col.logqueries != 'unknown') ? col.logqueries : cfg.logqueries_cfg,
 				log_size: cfg.log_size,
 				log_ok,
+				source: col ? (col.source ?? 'collector') : 'fallback',
 				allowed_domain: cfg.allowed_domain,
-				updated_at: time()
+				updated_at: col ? (col.updated_at ?? time()) : time()
 			};
 		}
 	},
 
 	stats: {
 		call: function() {
+			let cfg = load_adblock_config();
+			let col = call_collector('stats', {});
+			if (col) {
+				let lq = (col.logqueries && col.logqueries != 'unknown') ? col.logqueries : cfg.logqueries_cfg;
+				return {
+					total: col.total ?? 0,
+					allowed: col.allowed ?? 0,
+					rewritten: col.rewritten ?? 0,
+					blocked: col.blocked ?? 0,
+					logqueries: lq,
+					source: col.source ?? 'collector',
+					rows_buffered: col.rows_buffered ?? 0,
+					enabled: cfg.enabled,
+					installed: cfg.installed,
+					updated_at: col.updated_at ?? time()
+				};
+			}
+
 			let snap = get_snapshot(false);
 			return {
 				total: snap.summary.total,
@@ -1562,6 +1865,8 @@ const methods = {
 				rewritten: snap.summary.rewritten,
 				blocked: snap.summary.blocked,
 				logqueries: snap.cfg.logqueries,
+				source: 'fallback',
+				rows_buffered: length(snap.rows),
 				enabled: snap.cfg.enabled,
 				installed: snap.cfg.installed,
 				updated_at: snap.updated_at
@@ -1582,19 +1887,38 @@ const methods = {
 		},
 		call: function(req) {
 			let args = req.args ?? {};
-			let snap = get_snapshot(false);
 			let page_size = (type(args.page_size) == 'int') ? args.page_size : MAX_PAGE_SIZE;
-			if (page_size < 1)
+			if (page_size < 1 || page_size > MAX_PAGE_SIZE)
 				page_size = MAX_PAGE_SIZE;
-			if (page_size > MAX_PAGE_SIZE)
-				page_size = MAX_PAGE_SIZE;
+			let page = (type(args.page) == 'int' && args.page >= 1) ? args.page : 1;
 
+			let cfg = load_adblock_config();
+			let ctx = load_device_context(false);
+			let use_filter_ips = (type(args.device) == 'string' && length(trim(args.device)) > 0) ||
+				(type(args.tag) == 'string' && length(trim(args.tag)) > 0);
+			let filter_ips = use_filter_ips ? collect_device_filter_ips(ctx, args.device, args.tag) : [];
+			let token_ips = (type(args.search) == 'string' && length(trim(args.search)) > 0)
+				? build_token_ips(ctx, args.search)
+				: {};
+
+			let col = call_collector('query', {
+				page,
+				page_size,
+				search: (type(args.search) == 'string') ? args.search : '',
+				status: (type(args.status) == 'string') ? args.status : 'all',
+				domain: (type(args.domain) == 'string') ? args.domain : '',
+				allowlist: (type(args.allowlist) == 'string') ? args.allowlist : 'all',
+				filter_ips,
+				use_filter_ips,
+				token_ips
+			});
+			if (col)
+				return merge_collector_response(col, cfg, ctx);
+
+			let snap = get_snapshot(false);
 			let filtered = filter_rows(snap.rows, args);
 			let total_filtered = length(filtered);
 			let total_pages = max(1, int((total_filtered + page_size - 1) / page_size));
-			let page = (type(args.page) == 'int') ? args.page : 1;
-			if (page < 1)
-				page = 1;
 			if (page > total_pages)
 				page = total_pages;
 
@@ -1614,6 +1938,8 @@ const methods = {
 					logqueries: snap.cfg.logqueries,
 					log_size: snap.cfg.log_size,
 					log_ok: snap.log_ok,
+					source: 'fallback',
+					rows_buffered: length(snap.rows),
 					truncated: snap.truncated,
 					updated_at: snap.updated_at,
 					total_filtered,

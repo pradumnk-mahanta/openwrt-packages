@@ -238,6 +238,8 @@ test('package layout, LF line endings, metadata, ACL isolation, and security con
 	const menuPath = path.join(PKG, 'usr', 'share', 'luci', 'menu.d', 'luci-app-adblock-fast-dashboard.json');
 	const aclPath = path.join(PKG, 'usr', 'share', 'rpcd', 'acl.d', 'luci-app-adblock-fast-dashboard.json');
 	const ucodePath = path.join(PKG, 'usr', 'share', 'rpcd', 'ucode', 'luci.adblock_dashboard');
+	const initPath = path.join(PKG, 'etc', 'init.d', 'adblock-dashboard');
+	const collectorPath = path.join(PKG, 'usr', 'libexec', 'adblock-dashboard-collector');
 	const keepPath = path.join(PKG, 'lib', 'upgrade', 'keep.d', 'luci-app-adblock-fast-dashboard');
 	const postInstallPath = path.join(ROOT, 'packages', 'luci-app-adblock-fast-dashboard.post-install');
 	const modelPath = path.join(RES, 'adblock-dashboard', 'model.js');
@@ -245,11 +247,15 @@ test('package layout, LF line endings, metadata, ACL isolation, and security con
 	const cssPath = path.join(RES, 'adblock-dashboard', 'dashboard.css');
 	const viewPath = path.join(RES, 'view', 'services', 'adblock-dashboard.js');
 	const widgetPath = path.join(RES, 'view', 'dashboard', 'include', '35_adblock.js');
+	const iconAllowedPath = path.join(RES, 'view', 'dashboard', 'icons', 'adblock-allowed.svg');
+	const iconBlockedPath = path.join(RES, 'view', 'dashboard', 'icons', 'adblock-blocked.svg');
 
-	for (const f of [menuPath, aclPath, ucodePath, keepPath, postInstallPath, modelPath, dashPath, cssPath, viewPath, widgetPath]) {
+	for (const f of [menuPath, aclPath, ucodePath, initPath, collectorPath, keepPath, postInstallPath, modelPath, dashPath, cssPath, viewPath, widgetPath, iconAllowedPath, iconBlockedPath]) {
 		const buf = fs.readFileSync(f);
 		assert.equal(buf.includes(13), false, `${path.basename(f)} must use LF line endings`);
 	}
+	assert.match(fs.readFileSync(iconAllowedPath, 'utf8'), /^<svg /);
+	assert.match(fs.readFileSync(iconBlockedPath, 'utf8'), /^<svg /);
 
 	const menu = JSON.parse(fs.readFileSync(menuPath, 'utf8'));
 	assert.ok(menu['admin/services/adblock-dashboard'], 'registers admin/services/adblock-dashboard under Services');
@@ -280,6 +286,9 @@ test('package layout, LF line endings, metadata, ACL isolation, and security con
 	assert.match(ucode, /let chunks = \[\];[\s\S]*join\('', chunks\)/, 'avoids per-chunk 2 MiB substr copies');
 	assert.match(ucode, /function get_snapshot\(force\) \{[\s\S]{0,220}log_cache\.tag_rev == tag_rev[\s\S]*let raw = read_logread_tail\(\);/, 'short-circuits cache TTL before calling logread');
 	assert.match(ucode, /status:\s*\{\s*call:\s*function\(\)\s*\{\s*let cfg = load_adblock_config\(\);/, 'status reads config without calling get_snapshot');
+	assert.match(ucode, /call_collector\('stats'/, 'stats prefers live collector ubus object');
+	assert.match(ucode, /call_collector\('query'/, 'query prefers live collector ubus object');
+	assert.match(ucode, /source:\s*'fallback'/, 'surfaces fallback source state when collector is unavailable');
 	assert.match(ucode, /read_ipv6_neighbors\(\)/, 'maps IPv6 SLAAC/ULA addresses to MAC via neighbor table');
 	assert.match(ucode, /function canon_ip\(v\)/, 'canonicalizes IPv6 addresses before map lookup');
 	assert.match(ucode, /set_mac_name\(mac_name, mac, name, 'lease', 20\)/, 'populates MAC-to-hostname map from active DHCP leases for IPv6 matching');
@@ -300,14 +309,33 @@ test('package layout, LF line endings, metadata, ACL isolation, and security con
 	assert.match(ucode, /is_local_host\(domain, ctx\)[\s\S]*ev\.status = 'allowed'/, 'local/.lan hostnames count as allowed');
 	assert.match(ucode, /push\(created, qev\);[\s\S]*if \(length\(pending_std\) > MAX_PENDING\)/, 'retains std queries in created list even when evicted from pending_std');
 
+	const initScript = fs.readFileSync(initPath, 'utf8');
+	assert.match(initScript, /USE_PROCD=1/);
+	assert.match(initScript, /procd_set_param respawn/);
+	assert.match(initScript, /\/usr\/libexec\/adblock-dashboard-collector/);
+
+	const collector = fs.readFileSync(collectorPath, 'utf8');
+	assert.match(collector, /^#!\/usr\/bin\/env ucode\n/);
+	assert.match(collector, /import \* as uloop from 'uloop';/);
+	assert.match(collector, /conn\.publish\('adblock_dashboard\.collector', ubus_methods\)/);
+	assert.match(collector, /MAX_ROWS\s*=\s*10000/);
+	assert.match(collector, /MAX_DOMAINS_HIGH\s*=\s*6000[\s\S]*MAX_DOMAINS_LOW\s*=\s*4000/, 'uses hysteresis pruning on domain map');
+	assert.match(collector, /PENDING_TTL_S\s*=\s*10/, 'sweeps stale pending queries with TTL');
+	assert.match(collector, /checkpoint\.json/, 'checkpoints only on shutdown/EOF in tmpfs');
+	assert.match(collector, /kill_logread_child\(\)/, 'kills logread -f child on shutdown/EOF');
+	assert.match(collector, /exit\(1\)/, 'exits non-zero on EOF for procd respawn');
+	assert.equal(/\(\?:/.test(collector), false, 'collector avoids non-capturing groups (?:...) unsupported by musl POSIX ERE');
+	assert.equal(/\\x00|logfacility|\/var\/log/.test(collector), false, 'collector stays strictly in-memory');
+	assert.match(fs.readFileSync(postInstallPath, 'utf8'), /\/etc\/init\.d\/adblock-dashboard enable/);
+
 	const feed = JSON.parse(fs.readFileSync(path.join(ROOT, 'feed.json'), 'utf8'));
 	assert.equal(feed.openwrt_series, '25.12', 'feed pins openwrt_series for upstream series-tagged assets');
 	assert.equal(feed.openwrt, undefined, 'arch-only feed omits per-release openwrt field');
 	const pkg = feed.packages.find((p) => p.name === 'luci-app-adblock-fast-dashboard');
 	assert.ok(pkg, 'feed.json contains luci-app-adblock-fast-dashboard');
 	assert.equal(pkg.local.arch, 'noarch');
-	assert.equal(pkg.local.revision, 4);
-	for (const dep of ['luci-base', 'rpcd-mod-ucode', 'ucode-mod-fs', 'ucode-mod-uci']) {
+	assert.equal(pkg.local.revision, 6);
+	for (const dep of ['luci-base', 'rpcd-mod-ucode', 'ucode', 'ucode-mod-fs', 'ucode-mod-uci', 'ucode-mod-ubus', 'ucode-mod-uloop']) {
 		assert.match(pkg.local.depends, new RegExp(`\\b${dep}\\b`));
 	}
 
@@ -552,6 +580,22 @@ test('dashboard displays RAM-only guidance banner when logqueries is disabled', 
 	assert.match(banner.textContent, /DNS query logging is disabled/);
 	assert.match(banner.textContent, /log_size/);
 	assert.match(banner.textContent, /no flash writes/);
+
+	// Verify collector fallback banner and pill are surfaced when source === 'fallback'
+	const fbCtrl = dash.createController({
+		tagData: { devices: [] },
+		queryData: {
+			summary: { total: 42, allowed: 30, blocked: 10, rewritten: 2, allowlisted: 0 },
+			top: { queries: [], blocked: [], rewritten: [], clients: [] },
+			devices: [],
+			tags: [],
+			allowlist: [],
+			meta: { installed: true, enabled: true, dns: 'dnsmasq.servers', logqueries: 'extra', source: 'fallback', log_size: 131072, log_ok: true, truncated: true, updated_at: 1700000000, total_filtered: 42, page: 1, page_size: 100, total_pages: 1 },
+			rows: []
+		}
+	}, { usePoll: false });
+	assert.match(fbCtrl.root.querySelector('.abfd-banner').textContent, /Collector unavailable \(fallback mode\)/);
+	assert.match(fbCtrl.root.querySelector('.abfd-header').textContent, /Fallback \(12k lines\)/);
 });
 
 test('35_adblock luci-mod-dashboard include renders two Status cards using charts.kpi and supports legacy fallback', async () => {
@@ -604,6 +648,8 @@ test('35_adblock luci-mod-dashboard include renders two Status cards using chart
 	assert.equal(card0.textContent, 'Allowed + Rewritten|950|Allowed: 900,Rewritten: 50');
 	assert.equal(card1.textContent, 'Blocked|300|Total blocked');
 	assert.equal(kpiCalls.length, 2);
+	assert.equal(kpiCalls[0].icon, 'adblock-allowed');
+	assert.equal(kpiCalls[1].icon, 'adblock-blocked');
 
 	// 2. Logging disabled state shows "-" and "Query logging off"
 	const offOut = widget.render({
