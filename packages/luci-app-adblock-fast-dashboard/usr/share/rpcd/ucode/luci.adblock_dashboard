@@ -34,8 +34,8 @@ const CACHE_TTL_S = 5;
 const DEVICE_CACHE_TTL_S = 15;
 
 // Precompiled patterns (avoid per-line musl regex compilation cost).
-const RE_LOG_STD = /^(?:[A-Z][a-z]{2}[ \t]+[A-Z][a-z]{2}[ \t]+[0-9]{1,2}[ \t]+([0-9]{2}:[0-9]{2}:[0-9]{2})[ \t]+[0-9]{4}|[A-Z][a-z]{2}[ \t]+[0-9]{1,2}[ \t]+([0-9]{2}:[0-9]{2}:[0-9]{2})|[0-9]{4}-[0-9]{2}-[0-9]{2}T([0-9]{2}:[0-9]{2}:[0-9]{2})[^ \t]*)[ \t]+[^ \t]+[ \t]+dnsmasq(?:-[^\[ \t:]+)?\[([0-9]+)\]:[ \t]+(.+)$/;
-const RE_EXTRA = /^([0-9]+)[ \t]+([0-9A-Fa-f:.%-]+)\/([0-9]+)(?:\/[A-Za-z0-9]+)?[ \t]+(.+)$/;
+const RE_LOG_STD = /^([A-Z][a-z]{2}[ \t]+[A-Z][a-z]{2}[ \t]+[0-9]{1,2}[ \t]+([0-9]{2}:[0-9]{2}:[0-9]{2})[ \t]+[0-9]{4}|[A-Z][a-z]{2}[ \t]+[0-9]{1,2}[ \t]+([0-9]{2}:[0-9]{2}:[0-9]{2})|[0-9]{4}-[0-9]{2}-[0-9]{2}T([0-9]{2}:[0-9]{2}:[0-9]{2})[^ \t]*)[ \t]+[^ \t]+[ \t]+dnsmasq(-[A-Za-z0-9_.-]+)?\[([0-9]+)\]:[ \t]+(.+)$/;
+const RE_EXTRA = /^([0-9]+)[ \t]+([0-9A-Fa-f:.%-]+)\/([0-9]+)(\/[A-Za-z0-9]+)?[ \t]+(.+)$/;
 const RE_QUERY = /^query\[([^\]]+)\][ \t]+([^ \t]+)[ \t]+from[ \t]+([0-9A-Fa-f:.%-]+)$/;
 const RE_FORWARDED = /^forwarded[ \t]+([^ \t]+)[ \t]+to[ \t]+([0-9A-Fa-f:.%#-]+)$/;
 const RE_ANSWER = /^(config|reply|cached-stale|cached-neg|cached|\/[^ \t]+)[ \t]+([^ \t]+)[ \t]+is[ \t]+(.+)$/;
@@ -43,7 +43,7 @@ const RE_MAC_COLON = /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/;
 const RE_MAC_DASH = /^[0-9a-f]{2}(-[0-9a-f]{2}){5}$/;
 const RE_MAC_DOTS = /^[0-9a-f]{4}\.[0-9a-f]{4}\.[0-9a-f]{4}$/;
 const RE_MAC_BARE = /^[0-9a-f]{12}$/;
-const RE_IPV4 = /^[0-9]{1,3}(?:\.[0-9]{1,3}){3}$/;
+const RE_IPV4 = /^[0-9]{1,3}(\.[0-9]{1,3}){3}$/;
 const RE_IPV6 = /^[0-9a-fA-F:]+$/;
 const RE_ZONE = /%[^%]+$/;
 const RE_DASHES = /-/g;
@@ -54,12 +54,12 @@ const RE_TRIM_DOTS = /^\.+|\.+$/g;
 const RE_TRIM_SLASH = /^\/+|\/+$/g;
 const RE_NON_UCI = /[^a-z0-9]/g;
 const RE_TAG = /^[A-Za-z0-9 _.-]{1,24}$/;
-const RE_SAFE_PATH = /^\/(?:tmp|var)\/[A-Za-z0-9_./-]+$/;
+const RE_SAFE_PATH = /^\/(tmp|var)\/[A-Za-z0-9_./-]+$/;
 const RE_DNSMASQ_CONF_EXTRA = /^[ \t]*log-queries[ \t]*=[ \t]*(extra|proto)[ \t]*$/i;
 const RE_DOMAIN = /^[a-z0-9_.-]+$/;
 const RE_TOKEN_KV = /^(status|device|tag|ip|mac|domain|url|type|response|origin):(.+)$/;
 const RE_CNAME_VAL = /^<CNAME>$/i;
-const RE_NODATA = /^NODATA(?:-IPv[46])?$/i;
+const RE_NODATA = /^NODATA(-IPv[46])?$/i;
 
 let log_cache = null;
 let dev_cache = null;
@@ -192,7 +192,7 @@ function load_adblock_config() {
 	if (c.load('adblock-fast')) {
 		let all = c.get_all('adblock-fast') ?? {};
 		for (let _, s in all) {
-			if (type(s) != 'object' || s['.type'] != 'adblock-fast')
+			if (type(s) != 'object' || (s['.type'] != 'adblock-fast' && s['.type'] != 'adblock'))
 				continue;
 			info.installed = true;
 			info.enabled = (s.enabled == '1');
@@ -798,16 +798,16 @@ function parse_dnsmasq_log(text, cfg, ctx) {
 		let ml = match(line, RE_LOG_STD);
 		if (!ml)
 			continue;
-		let ts = ml[1] ?? ml[2] ?? ml[3] ?? '';
-		let pid = ml[4];
-		let msg = trim(ml[5]);
+		let ts = ml[2] ?? ml[3] ?? ml[4] ?? '';
+		let pid = ml[6];
+		let msg = trim(ml[7]);
 
 		let me = match(msg, RE_EXTRA);
 		if (me) {
 			detected_extra = true;
 			let key = pid + ':' + me[1];
 			let client_ip = norm_ip(me[2]);
-			let rest = me[4];
+			let rest = me[5];
 
 			let mq = match(rest, RE_QUERY);
 			if (mq) {
@@ -1103,28 +1103,28 @@ function get_snapshot(force) {
 	}
 
 	let top_queries = values(dom_map);
-	sort(top_queries, (a, b) => b.count - a.count || (a.domain < b.domain ? -1 : 1));
+	sort(top_queries, (a, b) => b.count - a.count || (a.domain < b.domain ? -1 : (a.domain > b.domain ? 1 : 0)));
 	top_queries = slice(top_queries, 0, MAX_TOP);
 
 	let top_blocked = [];
 	for (let d, n in blk_map)
 		push(top_blocked, { domain: d, count: n, allowlisted: matches_allowlist(d, cfg.allowed_domain) });
-	sort(top_blocked, (a, b) => b.count - a.count || (a.domain < b.domain ? -1 : 1));
+	sort(top_blocked, (a, b) => b.count - a.count || (a.domain < b.domain ? -1 : (a.domain > b.domain ? 1 : 0)));
 	top_blocked = slice(top_blocked, 0, MAX_TOP);
 
 	let top_rewritten = [];
 	for (let d, n in rew_map)
 		push(top_rewritten, { domain: d, count: n, allowlisted: matches_allowlist(d, cfg.allowed_domain) });
-	sort(top_rewritten, (a, b) => b.count - a.count || (a.domain < b.domain ? -1 : 1));
+	sort(top_rewritten, (a, b) => b.count - a.count || (a.domain < b.domain ? -1 : (a.domain > b.domain ? 1 : 0)));
 	top_rewritten = slice(top_rewritten, 0, MAX_TOP);
 
 	let all_devices = values(cli_map);
-	sort(all_devices, (a, b) => b.total - a.total || (lc(a.name) < lc(b.name) ? -1 : 1));
+	sort(all_devices, (a, b) => b.total - a.total || (lc(a.name) < lc(b.name) ? -1 : (lc(a.name) > lc(b.name) ? 1 : 0)));
 	let top_clients = slice(all_devices, 0, MAX_TOP);
 	let devices_out = slice(all_devices, 0, MAX_DEVICES);
 
 	let tags_out = values(tag_map);
-	sort(tags_out, (a, b) => b.count - a.count || (lc(a.tag) < lc(b.tag) ? -1 : 1));
+	sort(tags_out, (a, b) => b.count - a.count || (lc(a.tag) < lc(b.tag) ? -1 : (lc(a.tag) > lc(b.tag) ? 1 : 0)));
 
 	let lq_mode = parsed.detected_extra ? 'extra' : cfg.logqueries_cfg;
 	if (lq_mode == 'off' && length(rows) > 0)

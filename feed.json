@@ -216,7 +216,7 @@
       }
     },
     {
-      "name": "luci-app-adblock-dashboard",
+      "name": "luci-app-adblock-fast-dashboard",
       "version": "1.0.0",
       "local": {
         "arch": "noarch",
