@@ -4,7 +4,7 @@ GitHub Actions prepares APKs from the upstream GitHub release assets pinned in
 [feed.json](feed.json) and commits the signed feed under `feed/` on `main`
 after each push, including merges. Routers download it from GitHub's raw URLs.
 
-The feed uses an architecture-only layout (`feed/<arch>/packages.adb`), so you do not need to update the feed URL for new OpenWrt point releases. Upstream series-specific packages (currently `mwan3`) follow `openwrt_series` (`25.12`) in [feed.json](feed.json). Legacy `feed/25.12.6/` indexes remain in place until existing routers switch to the new URL.
+The feed uses an architecture-only layout (`feed/<arch>/packages.adb`), so you do not need to update the feed URL for new OpenWrt point releases. Upstream series-specific packages (currently `mwan3`) follow `openwrt_series` (`25.12`) in [feed.json](feed.json).
 
 | Router target | Package architecture | APK index |
 | --- | --- | --- |
