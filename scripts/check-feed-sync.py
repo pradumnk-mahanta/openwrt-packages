@@ -38,9 +38,8 @@ def missing_feed_reason(config, feed_dir):
     if not (feed_dir / "keys" / "openwrt-packages-pm.pem").is_file():
         return f"missing {feed_dir / 'keys' / 'openwrt-packages-pm.pem'}"
 
-    release = config["openwrt"]
     for arch in config["architectures"]:
-        arch_dir = feed_dir / release / arch
+        arch_dir = feed_dir / arch
         if not (arch_dir / "packages.adb").is_file():
             return f"missing {arch_dir / 'packages.adb'}"
 

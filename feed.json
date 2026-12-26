@@ -1,5 +1,5 @@
 {
-  "openwrt": "25.12.6",
+  "openwrt_series": "25.12",
   "architectures": [
     "x86_64",
     "aarch64_cortex-a53"
@@ -213,6 +213,17 @@
         "url": "https://github.com/pradumnk-mahanta/openwrt-packages",
         "description": "Interactive network topology and discovered devices dashboard for LuCI",
         "depends": "luci-base rpcd-mod-ucode ucode-mod-fs ucode-mod-uci ucode-mod-rtnl"
+      }
+    },
+    {
+      "name": "luci-app-adblock-dashboard",
+      "version": "1.0.0",
+      "local": {
+        "arch": "noarch",
+        "revision": 1,
+        "url": "https://github.com/pradumnk-mahanta/openwrt-packages",
+        "description": "In-memory DNS stats, device-tagged logs, and dashboard widgets for adblock-fast",
+        "depends": "luci-base rpcd-mod-ucode ucode-mod-fs ucode-mod-uci"
       }
     },
     {

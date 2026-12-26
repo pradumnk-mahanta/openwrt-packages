@@ -1,0 +1,22 @@
+{
+	"luci-app-adblock-dashboard": {
+		"description": "Adblock Fast Dashboard: read-only in-memory DNS stats and logs with isolated custom device tags",
+		"read": {
+			"ubus": {
+				"luci.adblock_dashboard": [ "status", "stats", "query", "tags" ],
+				"luci-rpc": [ "getDHCPLeases", "getHostHints" ],
+				"file": [ "list" ],
+				"uci": [ "get" ]
+			},
+			"file": {
+				"/www/luci-static/resources/view/dashboard/lib": [ "list" ]
+			},
+			"uci": [ "adblock-fast", "dhcp", "system", "adblock-dashboard" ]
+		},
+		"write": {
+			"ubus": {
+				"luci.adblock_dashboard": [ "set_device_tags", "delete_device_tags" ]
+			}
+		}
+	}
+}

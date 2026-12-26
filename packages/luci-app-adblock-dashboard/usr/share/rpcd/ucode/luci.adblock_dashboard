@@ -1,0 +1,1485 @@
+// In-memory DNS query parser, device resolver, and isolated custom tag store
+// for LuCI Adblock Fast Dashboard.
+//
+// ubus object luci.adblock_dashboard, loaded by rpcd-mod-ucode:
+//   status             - adblock-fast state, dnsmasq logqueries mode, RAM log_size, read-only allowed_domain list
+//   stats              - lightweight total counts for dashboard widgets (Allowed + Rewritten, Blocked)
+//   query              - cached, filtered, 100-row paginated query log + summary + top-N + devices + tags
+//   tags               - custom device tag/label overrides from /etc/config/adblock-dashboard
+//   set_device_tags    - write isolated custom label/tags to /etc/config/adblock-dashboard
+//   delete_device_tags - delete custom label/tags section from /etc/config/adblock-dashboard
+//
+// Security boundaries:
+//   - Log source is strictly procd's in-memory ring buffer via fixed `/sbin/logread -e dnsmasq`.
+//   - adblock-fast, dhcp, and system UCI configs are strictly read-only.
+//   - Writes are restricted exclusively to /etc/config/adblock-dashboard via uci cursor API.
+
+'use strict';
+
+import { cursor } from 'uci';
+import { popen, readfile, stat, writefile } from 'fs';
+
+const TAG_CONFIG = 'adblock-dashboard';
+const TAG_CONFIG_PATH = '/etc/config/adblock-dashboard';
+const MAX_LOG_BYTES = 2097152;
+const MAX_EVENTS = 10000;
+const MAX_PENDING = 96;
+const MAX_ANSWERS = 3;
+const MAX_TOP = 10;
+const MAX_DEVICES = 200;
+const MAX_PAGE_SIZE = 100;
+const MAX_TAGS_PER_DEVICE = 8;
+const MAX_FILE_BYTES = 262144;
+const CACHE_TTL_S = 5;
+const DEVICE_CACHE_TTL_S = 15;
+
+// Precompiled patterns (avoid per-line musl regex compilation cost).
+const RE_LOG_STD = /^(?:[A-Z][a-z]{2}[ \t]+[A-Z][a-z]{2}[ \t]+[0-9]{1,2}[ \t]+([0-9]{2}:[0-9]{2}:[0-9]{2})[ \t]+[0-9]{4}|[A-Z][a-z]{2}[ \t]+[0-9]{1,2}[ \t]+([0-9]{2}:[0-9]{2}:[0-9]{2})|[0-9]{4}-[0-9]{2}-[0-9]{2}T([0-9]{2}:[0-9]{2}:[0-9]{2})[^ \t]*)[ \t]+[^ \t]+[ \t]+dnsmasq(?:-[^\[ \t:]+)?\[([0-9]+)\]:[ \t]+(.+)$/;
+const RE_EXTRA = /^([0-9]+)[ \t]+([0-9A-Fa-f:.%-]+)\/([0-9]+)(?:\/[A-Za-z0-9]+)?[ \t]+(.+)$/;
+const RE_QUERY = /^query\[([^\]]+)\][ \t]+([^ \t]+)[ \t]+from[ \t]+([0-9A-Fa-f:.%-]+)$/;
+const RE_FORWARDED = /^forwarded[ \t]+([^ \t]+)[ \t]+to[ \t]+([0-9A-Fa-f:.%#-]+)$/;
+const RE_ANSWER = /^(config|reply|cached-stale|cached-neg|cached|\/[^ \t]+)[ \t]+([^ \t]+)[ \t]+is[ \t]+(.+)$/;
+const RE_MAC_COLON = /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/;
+const RE_MAC_DASH = /^[0-9a-f]{2}(-[0-9a-f]{2}){5}$/;
+const RE_MAC_DOTS = /^[0-9a-f]{4}\.[0-9a-f]{4}\.[0-9a-f]{4}$/;
+const RE_MAC_BARE = /^[0-9a-f]{12}$/;
+const RE_IPV4 = /^[0-9]{1,3}(?:\.[0-9]{1,3}){3}$/;
+const RE_IPV6 = /^[0-9a-fA-F:]+$/;
+const RE_ZONE = /%[^%]+$/;
+const RE_DASHES = /-/g;
+const RE_DOTS = /\./g;
+const RE_PAIRS = /../g;
+const RE_SPACES = /[ \t]+/;
+const RE_TRIM_DOTS = /^\.+|\.+$/g;
+const RE_TRIM_SLASH = /^\/+|\/+$/g;
+const RE_NON_UCI = /[^a-z0-9]/g;
+const RE_TAG = /^[A-Za-z0-9 _.-]{1,24}$/;
+const RE_SAFE_PATH = /^\/(?:tmp|var)\/[A-Za-z0-9_./-]+$/;
+const RE_DNSMASQ_CONF_EXTRA = /^[ \t]*log-queries[ \t]*=[ \t]*(extra|proto)[ \t]*$/i;
+const RE_DOMAIN = /^[a-z0-9_.-]+$/;
+const RE_TOKEN_KV = /^(status|device|tag|ip|mac|domain|url|type|response|origin):(.+)$/;
+const RE_CNAME_VAL = /^<CNAME>$/i;
+const RE_NODATA = /^NODATA(?:-IPv[46])?$/i;
+
+let log_cache = null;
+let dev_cache = null;
+let tag_rev = 0;
+
+function now_sec() {
+	let c = clock(true);
+	return c ? c[0] : time();
+}
+
+function to_list(v) {
+	if (type(v) == 'array')
+		return v;
+	if (type(v) == 'string' && length(trim(v)) > 0)
+		return [ v ];
+	return [];
+}
+
+function has_ctrl(s) {
+	for (let i = 0; i < length(s); i++) {
+		let ch = ord(s, i);
+		if (ch < 32 || ch == 127)
+			return true;
+	}
+	return false;
+}
+
+function clean_hostname(v) {
+	if (type(v) != 'string')
+		return '';
+	let s = trim(v);
+	if (!length(s) || s == '*' || s == '?' || s == '---' || s == '-')
+		return '';
+	if (has_ctrl(s))
+		return '';
+	return s;
+}
+
+function norm_domain(v) {
+	if (type(v) != 'string')
+		return '';
+	let s = lc(trim(v));
+	s = replace(s, RE_TRIM_DOTS, '');
+	return s;
+}
+
+function norm_ip(v) {
+	if (type(v) != 'string')
+		return '';
+	let s = lc(trim(v));
+	s = replace(s, RE_ZONE, '');
+	if (substr(s, 0, 1) == '[' && substr(s, length(s) - 1, 1) == ']')
+		s = substr(s, 1, length(s) - 2);
+	if (match(s, RE_IPV4))
+		return s;
+	if (index(s, ':') >= 0 && match(s, RE_IPV6))
+		return s;
+	return '';
+}
+
+function norm_mac(v) {
+	if (type(v) != 'string')
+		return '';
+	let h = lc(trim(v));
+	let mac = '';
+
+	if (match(h, RE_MAC_COLON))
+		mac = h;
+	else if (match(h, RE_MAC_DASH))
+		mac = replace(h, RE_DASHES, ':');
+	else if (match(h, RE_MAC_DOTS) || match(h, RE_MAC_BARE)) {
+		h = replace(h, RE_DOTS, '');
+		mac = join(':', map(match(h, RE_PAIRS), (m) => m[0]));
+	}
+
+	return (length(mac) && mac != '00:00:00:00:00:00') ? mac : '';
+}
+
+function is_valid_key(v) {
+	let m = norm_mac(v);
+	if (length(m))
+		return m;
+	let ip = norm_ip(v);
+	if (length(ip))
+		return ip;
+	return '';
+}
+
+function section_id_for_key(key) {
+	let id = 'dev_' + replace(lc(key), RE_NON_UCI, '_');
+	return (length(id) > 48) ? substr(id, 0, 48) : id;
+}
+
+function safe_ram_path(p) {
+	if (type(p) != 'string')
+		return null;
+	let s = trim(p);
+	if (!length(s) || index(s, '..') >= 0)
+		return null;
+	return match(s, RE_SAFE_PATH) ? s : null;
+}
+
+function matches_allowlist(domain, allowlist) {
+	if (!length(domain) || !length(allowlist))
+		return false;
+	for (let entry in allowlist) {
+		if (!length(entry))
+			continue;
+		if (domain == entry)
+			return true;
+		let elen = length(entry);
+		if (length(domain) > elen + 1 && substr(domain, length(domain) - elen - 1) == '.' + entry)
+			return true;
+	}
+	return false;
+}
+
+function load_adblock_config() {
+	let info = {
+		installed: false,
+		enabled: false,
+		dns: 'dnsmasq.servers',
+		allowed_domain: [],
+		logqueries_cfg: 'off',
+		log_size: 64
+	};
+
+	let c = cursor();
+
+	if (c.load('adblock-fast')) {
+		let all = c.get_all('adblock-fast') ?? {};
+		for (let _, s in all) {
+			if (type(s) != 'object' || s['.type'] != 'adblock-fast')
+				continue;
+			info.installed = true;
+			info.enabled = (s.enabled == '1');
+			if (type(s.dns) == 'string' && length(trim(s.dns)))
+				info.dns = trim(s.dns);
+
+			let seen = {};
+			for (let raw in to_list(s.allowed_domain)) {
+				let d = norm_domain(raw);
+				if (length(d) && match(d, RE_DOMAIN) && !seen[d]) {
+					seen[d] = true;
+					push(info.allowed_domain, d);
+				}
+			}
+			sort(info.allowed_domain);
+			break;
+		}
+	}
+
+	if (c.load('dhcp')) {
+		let lq = c.get_first('dhcp', 'dnsmasq', 'logqueries');
+		if (lq == '1' || lq == 'true' || lq == 'yes')
+			info.logqueries_cfg = 'standard';
+	}
+
+	// Check /etc/dnsmasq.conf for log-queries=extra or log-queries=proto.
+	let conf = readfile('/etc/dnsmasq.conf', 65536);
+	if (type(conf) == 'string') {
+		for (let line in split(conf, '\n')) {
+			let m = match(line, RE_DNSMASQ_CONF_EXTRA);
+			if (m) {
+				info.logqueries_cfg = 'extra';
+				break;
+			}
+		}
+	}
+
+	if (c.load('system')) {
+		let sz = c.get_first('system', 'system', 'log_size');
+		let n = (type(sz) == 'string' || type(sz) == 'int') ? int(sz) : 0;
+		if (n > 0)
+			info.log_size = n;
+	}
+
+	return info;
+}
+
+function load_custom_tags() {
+	let by_mac = {}, by_ip = {}, list = [];
+	if (!stat(TAG_CONFIG_PATH))
+		return { by_mac, by_ip, list };
+
+	let c = cursor();
+	if (!c.load(TAG_CONFIG))
+		return { by_mac, by_ip, list };
+
+	c.foreach(TAG_CONFIG, 'device', (s) => {
+		let mac = norm_mac(s.mac);
+		let ip = norm_ip(s.ip);
+		let key = length(mac) ? mac : ip;
+		if (!length(key))
+			return;
+
+		let label = clean_hostname(s.label);
+		let tags = [], seen = {};
+		for (let raw in to_list(s.tag)) {
+			if (type(raw) != 'string')
+				continue;
+			let t = trim(raw);
+			let lk = lc(t);
+			if (length(t) && match(t, RE_TAG) && !seen[lk] && length(tags) < MAX_TAGS_PER_DEVICE) {
+				seen[lk] = true;
+				push(tags, t);
+			}
+		}
+
+		let rec = {
+			id: key,
+			sid: s['.name'],
+			mac,
+			ip,
+			label,
+			tags
+		};
+		push(list, rec);
+		if (length(mac))
+			by_mac[mac] = rec;
+		if (length(ip))
+			by_ip[ip] = rec;
+	});
+
+	return { by_mac, by_ip, list };
+}
+
+function register_host_name(hosts, name, domain_suffix) {
+	let n = norm_domain(name);
+	if (!length(n))
+		return;
+	hosts[n] = true;
+	if (length(domain_suffix) && index(n, '.') < 0)
+		hosts[n + '.' + domain_suffix] = true;
+}
+
+function set_device_entry(ip_map, ip, name, mac, source, prio) {
+	let nip = norm_ip(ip);
+	if (!length(nip))
+		return;
+	let cur = ip_map[nip];
+	let clean = clean_hostname(name);
+	let nmac = norm_mac(mac);
+
+	if (!cur) {
+		ip_map[nip] = { ip: nip, name: clean, mac: nmac, source: length(clean) ? source : 'ip', prio: length(clean) ? prio : 99 };
+		return;
+	}
+	if (length(nmac) && !length(cur.mac))
+		cur.mac = nmac;
+	if (length(clean) && (!length(cur.name) || prio < cur.prio)) {
+		cur.name = clean;
+		cur.source = source;
+		cur.prio = prio;
+	}
+}
+
+function load_device_context(force) {
+	let now = now_sec();
+	if (!force && dev_cache && now >= dev_cache.at && now - dev_cache.at < DEVICE_CACHE_TTL_S && dev_cache.tag_rev == tag_rev)
+		return dev_cache.ctx;
+
+	let ip_map = {};
+	let mac_name = {};
+	let mac_ip = {};
+	let local_hosts = { localhost: true };
+	let local_domains = { local: true };
+	let dnsmasq_domain = 'lan';
+	let lease_file = '/tmp/dhcp.leases';
+	let odhcpd_file = '/tmp/hosts/odhcpd';
+
+	let c = cursor();
+	if (c.load('dhcp')) {
+		let dom = norm_domain(c.get_first('dhcp', 'dnsmasq', 'domain'));
+		if (length(dom))
+			dnsmasq_domain = dom;
+		local_domains[dnsmasq_domain] = true;
+
+		let loc = c.get_first('dhcp', 'dnsmasq', 'local');
+		if (type(loc) == 'string') {
+			let ldom = norm_domain(replace(loc, RE_TRIM_SLASH, ''));
+			if (length(ldom))
+				local_domains[ldom] = true;
+		}
+
+		let lf = safe_ram_path(c.get_first('dhcp', 'dnsmasq', 'leasefile'));
+		if (lf)
+			lease_file = lf;
+
+		let of = safe_ram_path(c.get_first('dhcp', 'odhcpd', 'leasefile'));
+		if (of)
+			odhcpd_file = of;
+
+		// Priority 1 (auto): DHCP static leases in /etc/config/dhcp.
+		c.foreach('dhcp', 'host', (s) => {
+			let name = clean_hostname(s.name);
+			let ip = norm_ip(s.ip);
+			if (length(name))
+				register_host_name(local_hosts, name, dnsmasq_domain);
+
+			let macs = [];
+			for (let raw in to_list(s.mac)) {
+				for (let part in split(trim(raw), RE_SPACES)) {
+					let m = norm_mac(part);
+					if (length(m))
+						push(macs, m);
+				}
+			}
+
+			let primary_mac = length(macs) ? macs[0] : '';
+			if (length(ip))
+				set_device_entry(ip_map, ip, name, primary_mac, 'static', 10);
+
+			for (let m in macs) {
+				if (length(name) && !mac_name[m])
+					mac_name[m] = { name, source: 'static', prio: 10 };
+				if (length(ip) && !mac_ip[m])
+					mac_ip[m] = ip;
+			}
+		});
+
+		// Also collect explicit DHCP domain records (`config domain`).
+		c.foreach('dhcp', 'domain', (s) => {
+			let d = norm_domain(s.name);
+			let ip = norm_ip(s.ip);
+			if (length(d))
+				register_host_name(local_hosts, d, dnsmasq_domain);
+			if (length(ip) && length(d))
+				set_device_entry(ip_map, ip, d, '', 'hosts', 40);
+		});
+	}
+
+	// Priority 2 (auto): active IPv4 DHCP leases (/tmp/dhcp.leases).
+	let leases = readfile(lease_file, MAX_FILE_BYTES);
+	if (type(leases) == 'string') {
+		for (let line in split(leases, '\n')) {
+			let parts = split(trim(line), RE_SPACES);
+			if (length(parts) < 4)
+				continue;
+			let mac = norm_mac(parts[1]);
+			let ip = norm_ip(parts[2]);
+			let name = clean_hostname(parts[3]);
+			if (length(name))
+				register_host_name(local_hosts, name, dnsmasq_domain);
+			if (length(mac) && length(ip) && !mac_ip[mac])
+				mac_ip[mac] = ip;
+			if (length(mac) && mac_name[mac]) {
+				set_device_entry(ip_map, ip, mac_name[mac].name, mac, mac_name[mac].source, mac_name[mac].prio);
+			}
+			else if (length(ip)) {
+				set_device_entry(ip_map, ip, name, mac, 'lease', 20);
+			}
+		}
+	}
+
+	// Priority 3 (auto): active DHCPv6 leases (/tmp/hosts/odhcpd).
+	let odhcpd = readfile(odhcpd_file, MAX_FILE_BYTES);
+	if (type(odhcpd) == 'string') {
+		for (let line in split(odhcpd, '\n')) {
+			let tr = trim(line);
+			if (!length(tr) || substr(tr, 0, 1) == '#')
+				continue;
+			let parts = split(tr, RE_SPACES);
+			if (length(parts) < 2)
+				continue;
+			let ip = norm_ip(parts[0]);
+			let name = clean_hostname(parts[1]);
+			if (length(name))
+				register_host_name(local_hosts, name, dnsmasq_domain);
+			if (length(ip))
+				set_device_entry(ip_map, ip, name, '', 'dhcp6', 25);
+		}
+	}
+
+	// Priority 4 (auto): /etc/hosts.
+	let etc_hosts = readfile('/etc/hosts', MAX_FILE_BYTES);
+	if (type(etc_hosts) == 'string') {
+		for (let line in split(etc_hosts, '\n')) {
+			let tr = trim(line);
+			if (!length(tr) || substr(tr, 0, 1) == '#')
+				continue;
+			let parts = split(tr, RE_SPACES);
+			if (length(parts) < 2)
+				continue;
+			let ip = norm_ip(parts[0]);
+			let first = clean_hostname(parts[1]);
+			if (ip == '0.0.0.0' || ip == '::')
+				continue;
+			for (let i = 1; i < length(parts); i++) {
+				let h = parts[i];
+				if (substr(h, 0, 1) == '#')
+					break;
+				let ch = clean_hostname(h);
+				if (length(ch))
+					register_host_name(local_hosts, ch, dnsmasq_domain);
+			}
+			if (length(ip) && length(first))
+				set_device_entry(ip_map, ip, first, '', 'hosts', 40);
+		}
+	}
+
+	// Backfill MAC addresses from /proc/net/arp and cross-reference static names by MAC.
+	let arp = readfile('/proc/net/arp', MAX_FILE_BYTES);
+	if (type(arp) == 'string') {
+		let lines = split(arp, '\n');
+		for (let i = 1; i < length(lines); i++) {
+			let parts = split(trim(lines[i]), RE_SPACES);
+			if (length(parts) < 4)
+				continue;
+			let ip = norm_ip(parts[0]);
+			let mac = norm_mac(parts[3]);
+			if (!length(ip) || !length(mac))
+				continue;
+			if (!mac_ip[mac])
+				mac_ip[mac] = ip;
+			if (mac_name[mac])
+				set_device_entry(ip_map, ip, mac_name[mac].name, mac, mac_name[mac].source, mac_name[mac].prio);
+			else
+				set_device_entry(ip_map, ip, '', mac, 'ip', 99);
+		}
+	}
+
+	// Merge router loopback entry cleanly.
+	set_device_entry(ip_map, '127.0.0.1', 'localhost', '', 'hosts', 40);
+	set_device_entry(ip_map, '::1', 'localhost', '', 'hosts', 40);
+
+	// Load custom tags/labels from /etc/config/adblock-dashboard.
+	let custom = load_custom_tags();
+
+	let ctx = {
+		ip_map,
+		local_hosts,
+		local_domains,
+		dnsmasq_domain,
+		custom
+	};
+
+	dev_cache = { at: now, tag_rev, ctx };
+	return ctx;
+}
+
+function is_local_host(domain, ctx) {
+	if (!length(domain))
+		return false;
+	if (ctx.local_hosts[domain])
+		return true;
+	if (index(domain, '.') < 0)
+		return true;
+	for (let ldom in ctx.local_domains) {
+		let dlen = length(ldom);
+		if (domain == ldom || (length(domain) > dlen + 1 && substr(domain, length(domain) - dlen - 1) == '.' + ldom))
+			return true;
+	}
+	return false;
+}
+
+function resolve_device(raw_ip, ctx) {
+	let ip = norm_ip(raw_ip);
+	let auto = length(ip) ? ctx.ip_map[ip] : null;
+	let mac = auto ? auto.mac : '';
+	let auto_name = (auto && length(auto.name)) ? auto.name : '';
+	let auto_source = auto ? auto.source : 'ip';
+
+	let custom = (length(mac) && ctx.custom.by_mac[mac]) ? ctx.custom.by_mac[mac] : ((length(ip) && ctx.custom.by_ip[ip]) ? ctx.custom.by_ip[ip] : null);
+	let label = (custom && length(custom.label)) ? custom.label : '';
+	let tags = custom ? custom.tags : [];
+	let name = length(label) ? label : (length(auto_name) ? auto_name : (length(ip) ? ip : raw_ip));
+	let source = length(label) ? 'custom' : (length(auto_name) ? auto_source : 'ip');
+	let id = length(mac) ? mac : (length(ip) ? ip : raw_ip);
+
+	return {
+		id,
+		name,
+		auto_name,
+		ip: length(ip) ? ip : raw_ip,
+		mac,
+		source,
+		tags
+	};
+}
+
+function read_logread_tail() {
+	let bin = stat('/sbin/logread') ? '/sbin/logread' : (stat('/usr/sbin/logread') ? '/usr/sbin/logread' : null);
+	if (!bin)
+		return { ok: false, text: '', truncated: false, total_bytes: 0 };
+
+	// Strictly fixed in-memory command (no user-controlled arguments, zero flash I/O).
+	let p = popen(bin + ' -e dnsmasq', 'r');
+	if (!p)
+		return { ok: false, text: '', truncated: false, total_bytes: 0 };
+
+	let buf = '';
+	let total = 0;
+	let truncated = false;
+
+	while (true) {
+		let chunk = p.read(65536);
+		if (type(chunk) != 'string' || !length(chunk))
+			break;
+		total += length(chunk);
+		buf += chunk;
+		if (length(buf) > MAX_LOG_BYTES) {
+			buf = substr(buf, length(buf) - MAX_LOG_BYTES);
+			truncated = true;
+		}
+	}
+	p.close();
+
+	if (truncated) {
+		let nl = index(buf, '\n');
+		if (nl >= 0)
+			buf = substr(buf, nl + 1);
+	}
+
+	return { ok: true, text: buf, truncated, total_bytes: total };
+}
+
+function is_sinkhole_val(val) {
+	return (val == '0.0.0.0' || val == '::');
+}
+
+function append_response(ev, piece) {
+	if (!length(piece))
+		return;
+	if (!ev.answers)
+		ev.answers = [];
+	for (let existing in ev.answers) {
+		if (existing == piece)
+			return;
+	}
+	if (length(ev.answers) < MAX_ANSWERS)
+		push(ev.answers, piece);
+	ev.answer_count = (ev.answer_count ?? 0) + 1;
+}
+
+function finalize_response(ev) {
+	if (ev.cname_target && ev.answers && length(ev.answers) > 0) {
+		let vals = [];
+		for (let a in ev.answers) {
+			if (a != ev.cname_target)
+				push(vals, a);
+		}
+		if (length(vals) > 0) {
+			let base = ev.cname_target + ' -> ' + join(', ', vals);
+			if ((ev.answer_count ?? 0) > MAX_ANSWERS)
+				base += sprintf(' (+%d)', ev.answer_count - MAX_ANSWERS);
+			return base;
+		}
+	}
+	if (ev.answers && length(ev.answers) > 0) {
+		let base = join(', ', ev.answers);
+		if ((ev.answer_count ?? 0) > MAX_ANSWERS)
+			base += sprintf(' (+%d)', ev.answer_count - MAX_ANSWERS);
+		return base;
+	}
+	if (ev.forwarded && length(ev.upstream))
+		return '-> ' + ev.upstream;
+	return '';
+}
+
+function classify_answer(ev, kind, domain, answer, blocked_domains, ctx) {
+	let is_cname = match(answer, RE_CNAME_VAL) != null;
+	let is_nodata = match(answer, RE_NODATA) != null;
+	let is_nx = (uc(answer) == 'NXDOMAIN');
+	let is_refused = (uc(answer) == 'REFUSED');
+	let clean_ans = is_cname ? 'CNAME' : answer;
+
+	if (index(kind, '/') == 0) {
+		if (index(kind, 'adblock-fast') >= 0) {
+			ev.status = 'blocked';
+			ev.origin = 'addnhosts';
+			blocked_domains[domain] = true;
+			append_response(ev, clean_ans);
+			return;
+		}
+		if (is_sinkhole_val(answer) || is_nx || is_refused) {
+			ev.status = 'blocked';
+			ev.origin = 'hosts';
+			blocked_domains[domain] = true;
+			append_response(ev, clean_ans);
+			return;
+		}
+		if (index(kind, '/tmp/hosts/dhcp') == 0 || index(kind, '/tmp/hosts/odhcpd') == 0) {
+			ev.status = 'allowed';
+			ev.origin = 'dhcp';
+			append_response(ev, clean_ans);
+			return;
+		}
+		if (kind == '/etc/hosts' || is_local_host(domain, ctx)) {
+			ev.status = 'allowed';
+			ev.origin = (kind == '/etc/hosts') ? 'hosts' : 'local';
+			append_response(ev, clean_ans);
+			return;
+		}
+		ev.status = 'rewritten';
+		ev.origin = 'hosts';
+		append_response(ev, clean_ans);
+		return;
+	}
+
+	if (kind == 'config') {
+		if (is_nx || is_refused || is_sinkhole_val(answer)) {
+			ev.status = 'blocked';
+			ev.origin = 'config';
+			blocked_domains[domain] = true;
+			append_response(ev, clean_ans);
+			return;
+		}
+		if (is_nodata || is_cname) {
+			ev.status = 'rewritten';
+			ev.origin = 'config';
+			append_response(ev, clean_ans);
+			return;
+		}
+		if (is_local_host(domain, ctx)) {
+			ev.status = 'allowed';
+			ev.origin = 'local';
+			append_response(ev, clean_ans);
+			return;
+		}
+		ev.status = 'rewritten';
+		ev.origin = 'config';
+		append_response(ev, clean_ans);
+		return;
+	}
+
+	if (kind == 'cached' || kind == 'cached-stale' || kind == 'cached-neg') {
+		if (is_sinkhole_val(answer)) {
+			ev.status = 'blocked';
+			ev.origin = 'cached';
+			blocked_domains[domain] = true;
+			append_response(ev, clean_ans);
+			return;
+		}
+		if (is_nx && blocked_domains[domain]) {
+			ev.status = 'blocked';
+			ev.origin = 'cached';
+			append_response(ev, clean_ans);
+			return;
+		}
+		ev.status = 'allowed';
+		ev.origin = 'cached';
+		if (is_nx)
+			append_response(ev, 'NXDOMAIN (cached)');
+		else
+			append_response(ev, clean_ans);
+		return;
+	}
+
+	// kind == 'reply'
+	if (is_sinkhole_val(answer)) {
+		ev.status = 'blocked';
+		ev.origin = 'reply';
+		blocked_domains[domain] = true;
+		append_response(ev, clean_ans);
+		return;
+	}
+	if (is_nx || is_refused) {
+		if (ev.forwarded) {
+			if (ev.status != 'rewritten') {
+				ev.status = 'allowed';
+				ev.origin = 'upstream';
+			}
+			append_response(ev, answer + ' (upstream)');
+		}
+		else {
+			ev.status = 'blocked';
+			ev.origin = 'reply';
+			blocked_domains[domain] = true;
+			append_response(ev, answer);
+		}
+		return;
+	}
+	if (ev.status != 'rewritten' && ev.status != 'blocked') {
+		ev.status = 'allowed';
+		ev.origin = ev.forwarded ? 'upstream' : 'reply';
+	}
+	append_response(ev, clean_ans);
+}
+
+function push_event(events, ev, allowlist) {
+	if (!ev || !ev.status)
+		return;
+	let resp = finalize_response(ev);
+	let item = {
+		seq: ev.seq ?? 0,
+		ts: ev.ts,
+		client_ip: ev.ip,
+		domain: ev.domain,
+		qtype: ev.qtype,
+		response: resp,
+		origin: ev.origin ?? '',
+		status: ev.status,
+		allowlisted: matches_allowlist(ev.domain, allowlist)
+	};
+	push(events, item);
+	if (length(events) > MAX_EVENTS)
+		shift(events);
+}
+
+function parse_dnsmasq_log(text, cfg, ctx) {
+	let events = [];
+	let blocked_domains = {};
+	let pending_extra = {};
+	let pending_std = [];
+	let last_resolved_std = {};
+	let last_cname_std = {};
+	let detected_extra = false;
+	let allowlist = cfg.allowed_domain;
+	let seq = 0;
+
+	function flush_ev(ev) {
+		if (!ev)
+			return;
+		if (ev.status)
+			push_event(events, ev, allowlist);
+		else if (ev.forwarded) {
+			ev.status = 'allowed';
+			ev.origin = 'forwarded';
+			push_event(events, ev, allowlist);
+		}
+	}
+
+	function find_pending_std(pid, domain) {
+		for (let i = length(pending_std) - 1; i >= 0; i--) {
+			let p = pending_std[i];
+			if (p.pid != pid || p.status != null)
+				continue;
+			if (p.domain == domain || p.target == domain)
+				return i;
+		}
+		return -1;
+	}
+
+	for (let line in split(text, '\n')) {
+		let ml = match(line, RE_LOG_STD);
+		if (!ml)
+			continue;
+		let ts = ml[1] ?? ml[2] ?? ml[3] ?? '';
+		let pid = ml[4];
+		let msg = trim(ml[5]);
+
+		let me = match(msg, RE_EXTRA);
+		if (me) {
+			detected_extra = true;
+			let key = pid + ':' + me[1];
+			let client_ip = norm_ip(me[2]);
+			let rest = me[4];
+
+			let mq = match(rest, RE_QUERY);
+			if (mq) {
+				if (pending_extra[key])
+					flush_ev(pending_extra[key]);
+				pending_extra[key] = {
+					seq: ++seq,
+					ts,
+					pid,
+					serial: me[1],
+					qtype: mq[1],
+					domain: norm_domain(mq[2]),
+					ip: length(client_ip) ? client_ip : norm_ip(mq[3]),
+					forwarded: false,
+					upstream: '',
+					answers: [],
+					answer_count: 0,
+					target: '',
+					cname_target: '',
+					awaiting_cname: false,
+					status: null,
+					origin: ''
+				};
+				continue;
+			}
+
+			let ev = pending_extra[key];
+			if (!ev)
+				continue;
+
+			let mf = match(rest, RE_FORWARDED);
+			if (mf) {
+				ev.forwarded = true;
+				ev.upstream = mf[2];
+				continue;
+			}
+
+			let ma = match(rest, RE_ANSWER);
+			if (ma) {
+				let kind = ma[1];
+				let adom = norm_domain(ma[2]);
+				let aval = trim(ma[3]);
+				if (match(aval, RE_CNAME_VAL)) {
+					ev.awaiting_cname = true;
+					if (ev.status == null && kind == 'config') {
+						ev.status = 'rewritten';
+						ev.origin = 'config';
+					}
+					continue;
+				}
+				if (ev.awaiting_cname && adom != ev.domain && !length(ev.cname_target)) {
+					ev.cname_target = adom;
+					ev.target = adom;
+					ev.awaiting_cname = false;
+				}
+				else if (!length(ev.cname_target) && adom == ev.domain && !match(aval, RE_IPV4) && index(aval, ':') < 0 && uc(aval) != 'NXDOMAIN' && uc(aval) != 'REFUSED' && !match(aval, RE_NODATA)) {
+					ev.cname_target = aval;
+					ev.target = norm_domain(aval);
+				}
+				classify_answer(ev, kind, ev.domain, aval, blocked_domains, ctx);
+				continue;
+			}
+			continue;
+		}
+
+		// Standard log-queries format.
+		let mq = match(msg, RE_QUERY);
+		if (mq) {
+			let qev = {
+				seq: ++seq,
+				ts,
+				pid,
+				qtype: mq[1],
+				domain: norm_domain(mq[2]),
+				ip: norm_ip(mq[3]),
+				forwarded: false,
+				upstream: '',
+				answers: [],
+				answer_count: 0,
+				target: '',
+				cname_target: '',
+				awaiting_cname: false,
+				status: null,
+				origin: ''
+			};
+			push(pending_std, qev);
+			if (length(pending_std) > MAX_PENDING)
+				flush_ev(shift(pending_std));
+			continue;
+		}
+
+		let mf = match(msg, RE_FORWARDED);
+		if (mf) {
+			let fdom = norm_domain(mf[1]);
+			let idx = find_pending_std(pid, fdom);
+			if (idx >= 0) {
+				pending_std[idx].forwarded = true;
+				pending_std[idx].upstream = mf[2];
+			}
+			continue;
+		}
+
+		let ma = match(msg, RE_ANSWER);
+		if (ma) {
+			let kind = ma[1];
+			let adom = norm_domain(ma[2]);
+			let aval = trim(ma[3]);
+
+			// If previous line for this PID was `is <CNAME>`, attach the target record to that query.
+			let cev = last_cname_std[pid];
+			if (cev && cev.awaiting_cname && !match(aval, RE_CNAME_VAL)) {
+				if (adom != cev.domain && !length(cev.cname_target)) {
+					cev.cname_target = adom;
+					cev.target = adom;
+				}
+				cev.awaiting_cname = false;
+				classify_answer(cev, kind, cev.domain, aval, blocked_domains, ctx);
+				last_resolved_std[pid] = { ev: cev, domain: cev.domain, target: cev.target };
+				continue;
+			}
+
+			let idx = find_pending_std(pid, adom);
+			if (idx >= 0) {
+				let ev = pending_std[idx];
+				if (match(aval, RE_CNAME_VAL)) {
+					ev.awaiting_cname = true;
+					last_cname_std[pid] = ev;
+					if (ev.status == null && kind == 'config') {
+						ev.status = 'rewritten';
+						ev.origin = 'config';
+					}
+					continue;
+				}
+				if (adom == ev.domain && !match(aval, RE_IPV4) && index(aval, ':') < 0 && uc(aval) != 'NXDOMAIN' && uc(aval) != 'REFUSED' && !match(aval, RE_NODATA)) {
+					ev.cname_target = aval;
+					ev.target = norm_domain(aval);
+				}
+				classify_answer(ev, kind, ev.domain, aval, blocked_domains, ctx);
+				last_resolved_std[pid] = { ev, domain: ev.domain, target: ev.target };
+				continue;
+			}
+
+			// Merge consecutive multi-answer lines belonging to the just-resolved query.
+			let last = last_resolved_std[pid];
+			if (last && (last.domain == adom || (length(last.target) && last.target == adom))) {
+				if (!match(aval, RE_CNAME_VAL)) {
+					if (!length(last.ev.cname_target) && adom != last.domain)
+						last.ev.cname_target = adom;
+					classify_answer(last.ev, kind, last.domain, aval, blocked_domains, ctx);
+				}
+			}
+		}
+	}
+
+	for (let _, ev in pending_extra)
+		flush_ev(ev);
+	for (let ev in pending_std)
+		flush_ev(ev);
+
+	// Sort newest first by original log sequence number.
+	sort(events, (a, b) => (b.seq ?? 0) - (a.seq ?? 0));
+	if (length(events) > MAX_EVENTS)
+		events = slice(events, 0, MAX_EVENTS);
+
+	return { events, detected_extra };
+}
+
+function get_snapshot(force) {
+	let now = now_sec();
+	let cfg = load_adblock_config();
+	let ctx = load_device_context(force);
+	let raw = read_logread_tail();
+	let tail_sig = (length(raw.text) > 128) ? substr(raw.text, length(raw.text) - 128) : raw.text;
+	let sig = sprintf('%d:%s:%d:%s', raw.total_bytes, tail_sig, tag_rev, join(',', cfg.allowed_domain));
+
+	if (!force && log_cache && now >= log_cache.at && now - log_cache.at < CACHE_TTL_S && log_cache.sig === sig) {
+		return log_cache.data;
+	}
+
+	let parsed = parse_dnsmasq_log(raw.text, cfg, ctx);
+	let summary = { total: 0, allowed: 0, blocked: 0, rewritten: 0, allowlisted: 0 };
+	let dom_map = {}, blk_map = {}, rew_map = {}, cli_map = {}, tag_map = {};
+	let rows = [];
+
+	for (let ev in parsed.events) {
+		let dev = resolve_device(ev.client_ip, ctx);
+		let row = {
+			ts: ev.ts,
+			device: dev.name,
+			device_id: dev.id,
+			auto_name: dev.auto_name,
+			ip: dev.ip,
+			mac: dev.mac,
+			source: dev.source,
+			tags: dev.tags,
+			domain: ev.domain,
+			qtype: ev.qtype,
+			response: ev.response,
+			origin: ev.origin,
+			status: ev.status,
+			allowlisted: ev.allowlisted
+		};
+		push(rows, row);
+
+		summary.total++;
+		if (ev.status == 'blocked')
+			summary.blocked++;
+		else if (ev.status == 'rewritten')
+			summary.rewritten++;
+		else
+			summary.allowed++;
+		if (ev.allowlisted)
+			summary.allowlisted++;
+
+		if (length(ev.domain)) {
+			let d = dom_map[ev.domain];
+			if (!d) {
+				d = { domain: ev.domain, count: 0, allowed: 0, blocked: 0, rewritten: 0, allowlisted: ev.allowlisted };
+				dom_map[ev.domain] = d;
+			}
+			d.count++;
+			d[ev.status]++;
+
+			if (ev.status == 'blocked')
+				blk_map[ev.domain] = (blk_map[ev.domain] ?? 0) + 1;
+			else if (ev.status == 'rewritten')
+				rew_map[ev.domain] = (rew_map[ev.domain] ?? 0) + 1;
+		}
+
+		let cid = dev.id;
+		let c = cli_map[cid];
+		if (!c) {
+			c = {
+				id: cid,
+				name: dev.name,
+				auto_name: dev.auto_name,
+				ip: dev.ip,
+				mac: dev.mac,
+				source: dev.source,
+				tags: dev.tags,
+				total: 0,
+				allowed: 0,
+				blocked: 0,
+				rewritten: 0
+			};
+			cli_map[cid] = c;
+		}
+		c.total++;
+		c[ev.status]++;
+
+		for (let t in dev.tags) {
+			let tk = lc(t);
+			let te = tag_map[tk];
+			if (!te) {
+				te = { tag: t, count: 0, devices: 0 };
+				tag_map[tk] = te;
+			}
+			te.count++;
+		}
+	}
+
+	// Ensure saved-tag devices also appear in device list so users can edit/remove them.
+	for (let rec in ctx.custom.list) {
+		if (!cli_map[rec.id]) {
+			let dev = resolve_device(length(rec.ip) ? rec.ip : rec.mac, ctx);
+			cli_map[rec.id] = {
+				id: rec.id,
+				name: length(rec.label) ? rec.label : (length(dev.auto_name) ? dev.auto_name : rec.id),
+				auto_name: dev.auto_name,
+				ip: rec.ip,
+				mac: rec.mac,
+				source: length(rec.label) ? 'custom' : dev.source,
+				tags: rec.tags,
+				total: 0,
+				allowed: 0,
+				blocked: 0,
+				rewritten: 0
+			};
+		}
+		for (let t in rec.tags) {
+			let tk = lc(t);
+			if (!tag_map[tk])
+				tag_map[tk] = { tag: t, count: 0, devices: 0 };
+		}
+	}
+
+	for (let _, c in cli_map) {
+		for (let t in c.tags) {
+			let tk = lc(t);
+			if (tag_map[tk])
+				tag_map[tk].devices++;
+		}
+	}
+
+	let top_queries = values(dom_map);
+	sort(top_queries, (a, b) => b.count - a.count || (a.domain < b.domain ? -1 : 1));
+	top_queries = slice(top_queries, 0, MAX_TOP);
+
+	let top_blocked = [];
+	for (let d, n in blk_map)
+		push(top_blocked, { domain: d, count: n, allowlisted: matches_allowlist(d, cfg.allowed_domain) });
+	sort(top_blocked, (a, b) => b.count - a.count || (a.domain < b.domain ? -1 : 1));
+	top_blocked = slice(top_blocked, 0, MAX_TOP);
+
+	let top_rewritten = [];
+	for (let d, n in rew_map)
+		push(top_rewritten, { domain: d, count: n, allowlisted: matches_allowlist(d, cfg.allowed_domain) });
+	sort(top_rewritten, (a, b) => b.count - a.count || (a.domain < b.domain ? -1 : 1));
+	top_rewritten = slice(top_rewritten, 0, MAX_TOP);
+
+	let all_devices = values(cli_map);
+	sort(all_devices, (a, b) => b.total - a.total || (lc(a.name) < lc(b.name) ? -1 : 1));
+	let top_clients = slice(all_devices, 0, MAX_TOP);
+	let devices_out = slice(all_devices, 0, MAX_DEVICES);
+
+	let tags_out = values(tag_map);
+	sort(tags_out, (a, b) => b.count - a.count || (lc(a.tag) < lc(b.tag) ? -1 : 1));
+
+	let lq_mode = parsed.detected_extra ? 'extra' : cfg.logqueries_cfg;
+	if (lq_mode == 'off' && length(rows) > 0)
+		lq_mode = 'standard';
+
+	let data = {
+		updated_at: time(),
+		cfg: {
+			installed: cfg.installed,
+			enabled: cfg.enabled,
+			dns: cfg.dns,
+			logqueries: lq_mode,
+			log_size: cfg.log_size,
+			allowed_domain: cfg.allowed_domain
+		},
+		log_ok: raw.ok,
+		truncated: raw.truncated || length(parsed.events) >= MAX_EVENTS,
+		summary,
+		top: {
+			queries: top_queries,
+			blocked: top_blocked,
+			rewritten: top_rewritten,
+			clients: top_clients
+		},
+		devices: devices_out,
+		tags: tags_out,
+		rows
+	};
+
+	log_cache = { at: now, sig, data };
+	return data;
+}
+
+function row_matches_token(row, token) {
+	let m = match(token, RE_TOKEN_KV);
+	if (m) {
+		let k = m[1];
+		let v = m[2];
+		if (k == 'status') {
+			if (v == 'allowlisted' || v == 'allow-listed')
+				return row.allowlisted;
+			return lc(row.status) == v;
+		}
+		if (k == 'device') {
+			return index(lc(row.device), v) >= 0 || index(lc(row.auto_name), v) >= 0 ||
+				index(lc(row.ip), v) >= 0 || index(lc(row.mac), v) >= 0;
+		}
+		if (k == 'tag') {
+			for (let t in row.tags) {
+				if (index(lc(t), v) >= 0)
+					return true;
+			}
+			return false;
+		}
+		if (k == 'ip')
+			return index(lc(row.ip), v) >= 0 || index(lc(row.response), v) >= 0;
+		if (k == 'mac')
+			return index(lc(row.mac), v) >= 0;
+		if (k == 'domain' || k == 'url')
+			return index(lc(row.domain), v) >= 0;
+		if (k == 'type')
+			return lc(row.qtype) == v;
+		if (k == 'response')
+			return index(lc(row.response), v) >= 0;
+		if (k == 'origin')
+			return index(lc(row.origin), v) >= 0;
+	}
+
+	if (index(lc(row.device), token) >= 0)
+		return true;
+	if (index(lc(row.auto_name), token) >= 0)
+		return true;
+	if (index(lc(row.ip), token) >= 0)
+		return true;
+	if (index(lc(row.mac), token) >= 0)
+		return true;
+	if (index(lc(row.domain), token) >= 0)
+		return true;
+	if (index(lc(row.qtype), token) >= 0)
+		return true;
+	if (index(lc(row.response), token) >= 0)
+		return true;
+	if (index(lc(row.origin), token) >= 0)
+		return true;
+	if (index(lc(row.status), token) >= 0)
+		return true;
+	if (index(lc(row.ts), token) >= 0)
+		return true;
+	if (row.allowlisted && index('allowlisted', token) >= 0)
+		return true;
+	for (let t in row.tags) {
+		if (index(lc(t), token) >= 0)
+			return true;
+	}
+	return false;
+}
+
+function filter_rows(rows, args) {
+	let status = (type(args.status) == 'string') ? lc(trim(args.status)) : 'all';
+	let device = (type(args.device) == 'string') ? lc(trim(args.device)) : '';
+	let tag = (type(args.tag) == 'string') ? lc(trim(args.tag)) : '';
+	let domain = (type(args.domain) == 'string') ? norm_domain(args.domain) : '';
+	let allowlist = (type(args.allowlist) == 'string') ? lc(trim(args.allowlist)) : 'all';
+	let search = (type(args.search) == 'string') ? lc(trim(args.search)) : '';
+	let tokens = length(search) ? filter(split(search, RE_SPACES), (t) => length(t) > 0) : [];
+
+	let out = [];
+	for (let row in rows) {
+		if (status != 'all' && status != '' && row.status != status)
+			continue;
+		if (length(device) && lc(row.device_id) != device && lc(row.ip) != device)
+			continue;
+		if (length(tag)) {
+			let found = false;
+			for (let t in row.tags) {
+				if (lc(t) == tag) {
+					found = true;
+					break;
+				}
+			}
+			if (!found)
+				continue;
+		}
+		if (length(domain)) {
+			let dlen = length(domain);
+			if (row.domain != domain && !(length(row.domain) > dlen + 1 && substr(row.domain, length(row.domain) - dlen - 1) == '.' + domain))
+				continue;
+		}
+		if (allowlist == 'only' && !row.allowlisted)
+			continue;
+		if (allowlist == 'exclude' && row.allowlisted)
+			continue;
+
+		let ok = true;
+		for (let tok in tokens) {
+			if (!row_matches_token(row, tok)) {
+				ok = false;
+				break;
+			}
+		}
+		if (ok)
+			push(out, row);
+	}
+	return out;
+}
+
+const methods = {
+	status: {
+		call: function() {
+			let snap = get_snapshot(false);
+			return {
+				installed: snap.cfg.installed,
+				enabled: snap.cfg.enabled,
+				dns: snap.cfg.dns,
+				logqueries: snap.cfg.logqueries,
+				log_size: snap.cfg.log_size,
+				log_ok: snap.log_ok,
+				allowed_domain: snap.cfg.allowed_domain,
+				updated_at: snap.updated_at
+			};
+		}
+	},
+
+	stats: {
+		call: function() {
+			let snap = get_snapshot(false);
+			return {
+				total: snap.summary.total,
+				allowed: snap.summary.allowed,
+				rewritten: snap.summary.rewritten,
+				blocked: snap.summary.blocked,
+				logqueries: snap.cfg.logqueries,
+				enabled: snap.cfg.enabled,
+				installed: snap.cfg.installed,
+				updated_at: snap.updated_at
+			};
+		}
+	},
+
+	query: {
+		args: {
+			page: 1,
+			page_size: 100,
+			search: '',
+			status: 'all',
+			device: '',
+			tag: '',
+			domain: '',
+			allowlist: 'all'
+		},
+		call: function(req) {
+			let args = req.args ?? {};
+			let snap = get_snapshot(false);
+			let page_size = (type(args.page_size) == 'int') ? args.page_size : MAX_PAGE_SIZE;
+			if (page_size < 1)
+				page_size = MAX_PAGE_SIZE;
+			if (page_size > MAX_PAGE_SIZE)
+				page_size = MAX_PAGE_SIZE;
+
+			let filtered = filter_rows(snap.rows, args);
+			let total_filtered = length(filtered);
+			let total_pages = max(1, int((total_filtered + page_size - 1) / page_size));
+			let page = (type(args.page) == 'int') ? args.page : 1;
+			if (page < 1)
+				page = 1;
+			if (page > total_pages)
+				page = total_pages;
+
+			let start = (page - 1) * page_size;
+			let page_rows = slice(filtered, start, start + page_size);
+
+			return {
+				summary: snap.summary,
+				top: snap.top,
+				devices: snap.devices,
+				tags: snap.tags,
+				allowlist: snap.cfg.allowed_domain,
+				meta: {
+					installed: snap.cfg.installed,
+					enabled: snap.cfg.enabled,
+					dns: snap.cfg.dns,
+					logqueries: snap.cfg.logqueries,
+					log_size: snap.cfg.log_size,
+					log_ok: snap.log_ok,
+					truncated: snap.truncated,
+					updated_at: snap.updated_at,
+					total_filtered,
+					page,
+					page_size,
+					total_pages
+				},
+				rows: page_rows
+			};
+		}
+	},
+
+	tags: {
+		call: function() {
+			let custom = load_custom_tags();
+			return { devices: custom.list };
+		}
+	},
+
+	set_device_tags: {
+		args: {
+			key: '',
+			mac: '',
+			ip: '',
+			label: '',
+			tags: []
+		},
+		call: function(req) {
+			let args = req.args ?? {};
+			let mac = norm_mac(args.mac);
+			let ip = norm_ip(args.ip);
+			let key = is_valid_key(args.key);
+			if (!length(key))
+				key = length(mac) ? mac : ip;
+			if (!length(key))
+				return { ok: false, error: 'A valid MAC or IP address is required.' };
+
+			let label = (type(args.label) == 'string') ? clean_hostname(args.label) : '';
+			if (length(label) > 48)
+				return { ok: false, error: 'Label must be 48 characters or fewer.' };
+
+			let tags = [], seen = {};
+			for (let raw in to_list(args.tags)) {
+				if (type(raw) != 'string')
+					continue;
+				let t = trim(raw);
+				if (!length(t))
+					continue;
+				if (!match(t, RE_TAG))
+					return { ok: false, error: 'Tags may only contain letters, numbers, spaces, dots, hyphens, and underscores (max 24 chars).' };
+				let lk = lc(t);
+				if (!seen[lk]) {
+					if (length(tags) >= MAX_TAGS_PER_DEVICE)
+						return { ok: false, error: 'A maximum of 8 tags is allowed per device.' };
+					seen[lk] = true;
+					push(tags, t);
+				}
+			}
+
+			if (!stat(TAG_CONFIG_PATH)) {
+				if (writefile(TAG_CONFIG_PATH, '') == null)
+					return { ok: false, error: 'Unable to create /etc/config/adblock-dashboard.' };
+			}
+
+			let c = cursor();
+			if (!c.load(TAG_CONFIG))
+				return { ok: false, error: 'Unable to load /etc/config/adblock-dashboard.' };
+
+			let sid = section_id_for_key(key);
+			if (!length(label) && !length(tags)) {
+				c.delete(TAG_CONFIG, sid);
+			}
+			else {
+				c.set(TAG_CONFIG, sid, 'device');
+				if (length(mac))
+					c.set(TAG_CONFIG, sid, 'mac', mac);
+				else
+					c.delete(TAG_CONFIG, sid, 'mac');
+				if (length(ip))
+					c.set(TAG_CONFIG, sid, 'ip', ip);
+				else
+					c.delete(TAG_CONFIG, sid, 'ip');
+				if (length(label))
+					c.set(TAG_CONFIG, sid, 'label', label);
+				else
+					c.delete(TAG_CONFIG, sid, 'label');
+				c.delete(TAG_CONFIG, sid, 'tag');
+				if (length(tags))
+					c.set(TAG_CONFIG, sid, 'tag', tags);
+			}
+
+			c.save(TAG_CONFIG);
+			c.commit(TAG_CONFIG);
+			tag_rev++;
+			dev_cache = null;
+			log_cache = null;
+
+			return {
+				ok: true,
+				device: { id: key, sid, mac, ip, label, tags }
+			};
+		}
+	},
+
+	delete_device_tags: {
+		args: {
+			key: ''
+		},
+		call: function(req) {
+			let key = is_valid_key(req.args?.key);
+			if (!length(key))
+				return { ok: false, error: 'A valid MAC or IP address is required.' };
+
+			if (!stat(TAG_CONFIG_PATH))
+				return { ok: true };
+
+			let c = cursor();
+			if (!c.load(TAG_CONFIG))
+				return { ok: false, error: 'Unable to load /etc/config/adblock-dashboard.' };
+
+			let sid = section_id_for_key(key);
+			c.delete(TAG_CONFIG, sid);
+			c.save(TAG_CONFIG);
+			c.commit(TAG_CONFIG);
+			tag_rev++;
+			dev_cache = null;
+			log_cache = null;
+
+			return { ok: true };
+		}
+	}
+};
+
+return { 'luci.adblock_dashboard': methods };

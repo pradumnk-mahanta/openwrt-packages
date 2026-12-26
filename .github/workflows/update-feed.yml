@@ -38,8 +38,9 @@ jobs:
           mkdir -p feed
           # Keep older versions of active packages for cached indexes.
           cp -a "$RUNNER_TEMP/site/." feed/
-          release=$(jq -er '.openwrt' feed.json)
-          rm -f -- "feed/$release/"*/{openwrt-packages-pm,luci-theme-glass,luci-theme-argon,luci-theme-material3}-[0-9]*.apk
+          while IFS= read -r arch; do
+            rm -f -- "feed/$arch/"{openwrt-packages-pm,luci-theme-glass,luci-theme-argon,luci-theme-material3}-[0-9]*.apk
+          done < <(jq -er '.architectures[]' feed.json)
           git add -- feed/
           if git diff --cached --quiet; then
             exit 0

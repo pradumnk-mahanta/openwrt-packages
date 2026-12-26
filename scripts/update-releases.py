@@ -61,8 +61,16 @@ def match_assets(package, assets, series):
     return selected
 
 
+def openwrt_series(config):
+    if "openwrt_series" in config:
+        return str(config["openwrt_series"])
+    value = config["openwrt"]
+    release = value[0] if isinstance(value, list) else value
+    return release.rsplit(".", 1)[0]
+
+
 def update(config):
-    series = config["openwrt"].rsplit(".", 1)[0]
+    series = openwrt_series(config)
     token = github_token()
     releases = {}
     changed = False
