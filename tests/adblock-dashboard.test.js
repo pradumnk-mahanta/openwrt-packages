@@ -288,6 +288,9 @@ test('package layout, LF line endings, metadata, ACL isolation, and security con
 	assert.match(ucode, /status:\s*\{\s*call:\s*function\(\)\s*\{\s*let cfg = load_adblock_config\(\);/, 'status reads config without calling get_snapshot');
 	assert.match(ucode, /call_collector\('stats'/, 'stats prefers live collector ubus object');
 	assert.match(ucode, /call_collector\('query'/, 'query prefers live collector ubus object');
+	assert.ok(ucode.indexOf('function resolve_device(') < ucode.indexOf('function merge_collector_response('), 'resolve_device must be declared before merge_collector_response (ucode does not hoist)');
+	assert.ok(ucode.indexOf('function canon_ip(') < ucode.indexOf('function collect_device_filter_ips('), 'canon_ip must be declared before collect_device_filter_ips');
+	assert.ok(ucode.indexOf('function matches_allowlist(') < ucode.indexOf('function merge_collector_response('), 'matches_allowlist must be declared before merge_collector_response');
 	assert.match(ucode, /source:\s*'fallback'/, 'surfaces fallback source state when collector is unavailable');
 	assert.match(ucode, /read_ipv6_neighbors\(\)/, 'maps IPv6 SLAAC/ULA addresses to MAC via neighbor table');
 	assert.match(ucode, /function canon_ip\(v\)/, 'canonicalizes IPv6 addresses before map lookup');
@@ -333,8 +336,10 @@ test('package layout, LF line endings, metadata, ACL isolation, and security con
 	assert.equal(feed.openwrt, undefined, 'arch-only feed omits per-release openwrt field');
 	const pkg = feed.packages.find((p) => p.name === 'luci-app-adblock-fast-dashboard');
 	assert.ok(pkg, 'feed.json contains luci-app-adblock-fast-dashboard');
+	assert.match(ucode, /all\.config/, 'matches adblock-fast config section regardless of type alias');
+	assert.match(collector, /all\.config/, 'collector matches adblock-fast config section regardless of type alias');
 	assert.equal(pkg.local.arch, 'noarch');
-	assert.equal(pkg.local.revision, 6);
+	assert.equal(pkg.local.revision, 8);
 	for (const dep of ['luci-base', 'rpcd-mod-ucode', 'ucode', 'ucode-mod-fs', 'ucode-mod-uci', 'ucode-mod-ubus', 'ucode-mod-uloop']) {
 		assert.match(pkg.local.depends, new RegExp(`\\b${dep}\\b`));
 	}
@@ -646,7 +651,7 @@ test('35_adblock luci-mod-dashboard include renders two Status cards using chart
 	const card0 = out.cards[0].node();
 	const card1 = out.cards[1].node();
 	assert.equal(card0.textContent, 'Allowed + Rewritten|950|Allowed: 900,Rewritten: 50');
-	assert.equal(card1.textContent, 'Blocked|300|Total blocked');
+	assert.equal(card1.textContent, 'Blocked|300|Total blocked DNS queries');
 	assert.equal(kpiCalls.length, 2);
 	assert.equal(kpiCalls[0].icon, 'adblock-allowed');
 	assert.equal(kpiCalls[1].icon, 'adblock-blocked');

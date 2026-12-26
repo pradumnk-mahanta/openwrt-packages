@@ -120,7 +120,12 @@ function fetchQuery(params) {
 		p.domain || '',
 		p.allowlist || 'all'
 	)).then(
-		(res) => ({ data: res, error: null }),
+		(res) => {
+			if (!res || typeof res !== 'object' || !res.meta || !res.summary) {
+				return { data: null, error: 'RPCD returned an empty response (check logread -e rpcd or test ubus call luci.adblock_dashboard query).' };
+			}
+			return { data: res, error: null };
+		},
 		(err) => ({ data: null, error: (err && (err.message || String(err))) || 'RPC call failed' })
 	);
 }

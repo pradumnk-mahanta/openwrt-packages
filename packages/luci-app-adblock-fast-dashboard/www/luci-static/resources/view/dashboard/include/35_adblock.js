@@ -108,7 +108,7 @@ return baseclass.extend({
 			? [E('em', {}, ['Unavailable'])]
 			: (loggingOff
 				? [E('em', {}, ['Query logging off'])]
-				: [stats.source === 'fallback' ? 'Fallback (12k lines)' : (stats.source === 'backfilling' ? 'Backfilling…' : 'Total blocked')]);
+				: [stats.source === 'fallback' ? 'Fallback (12k lines)' : (stats.source === 'backfilling' ? 'Backfilling…' : 'Total blocked DNS queries')]);
 
 		return charts.kpi({
 			icon: 'adblock-blocked',
