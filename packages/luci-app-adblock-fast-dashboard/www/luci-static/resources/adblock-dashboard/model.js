@@ -5,7 +5,7 @@
 'use strict';
 'require baseclass';
 
-const PAGE_SIZE = 100;
+const PAGE_SIZE = 50;
 const MAX_TAGS_PER_DEVICE = 8;
 
 const RE_MAC_COLON = /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/;

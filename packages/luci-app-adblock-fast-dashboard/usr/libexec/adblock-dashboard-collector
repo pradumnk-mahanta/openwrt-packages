@@ -22,7 +22,7 @@ const CHECKPOINT_TMP = RUN_DIR + '/checkpoint.json.tmp';
 const CHECKPOINT_VER = 1;
 
 const MAX_ROWS = 10000;
-const MAX_PAGE_SIZE = 100;
+const MAX_PAGE_SIZE = 50;
 const MAX_TOP = 10;
 const MAX_CLIENTS_OUT = 100;
 
@@ -1019,7 +1019,7 @@ const ubus_methods = {
 	query: {
 		args: {
 			page: 1,
-			page_size: 100,
+			page_size: 50,
 			search: '',
 			status: 'all',
 			domain: '',
@@ -1027,7 +1027,7 @@ const ubus_methods = {
 			filter_ips: [],
 			use_filter_ips: false,
 			token_ips: {},
-			hide_noise: false
+			hide_noise: true
 		},
 		call: function(req) {
 			let args = req.args ?? {};
@@ -1041,7 +1041,7 @@ const ubus_methods = {
 			let search = (type(args.search) == 'string') ? lc(trim(args.search)) : '';
 			let tokens = length(search) ? filter(split(search, RE_SPACES), (t) => length(t) > 0) : [];
 			let use_fips = !!args.use_filter_ips;
-			let hide_noise = !!args.hide_noise;
+			let hide_noise = (args.hide_noise == null) ? true : !!args.hide_noise;
 			let fip_set = {};
 			if (use_fips) {
 				for (let ip in to_list(args.filter_ips))

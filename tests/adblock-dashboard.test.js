@@ -342,9 +342,12 @@ test('package layout, LF line endings, metadata, ACL isolation, and security con
 	assert.match(ucode, /MAX_STICKY_HIGH\s*=\s*2048[\s\S]*MAX_STICKY_LOW\s*=\s*1024/, 'bounds sticky IP-to-MAC cache with hysteresis');
 	assert.match(ucode, /function is_noise_row\(row\)/, 'supports hiding PTR/localhost noise rows');
 	assert.match(collector, /function is_noise_row\(row\)/, 'collector filters PTR/localhost rows server-side');
-	assert.match(collector, /hide_noise:\s*false/, 'collector exposes hide_noise query arg');
+	assert.match(ucode, /const MAX_PAGE_SIZE = 50;/, 'ucode enforces 50-row max page size');
+	assert.match(ucode, /hide_noise:\s*true/, 'ucode defaults hide_noise to true');
+	assert.match(collector, /const MAX_PAGE_SIZE = 50;/, 'collector enforces 50-row max page size');
+	assert.match(collector, /hide_noise:\s*true/, 'collector exposes hide_noise query arg defaulted to true');
 	assert.equal(pkg.local.arch, 'noarch');
-	assert.equal(pkg.local.revision, 9);
+	assert.equal(pkg.local.revision, 10);
 	for (const dep of ['luci-base', 'rpcd-mod-ucode', 'ucode', 'ucode-mod-fs', 'ucode-mod-uci', 'ucode-mod-ubus', 'ucode-mod-uloop']) {
 		assert.match(pkg.local.depends, new RegExp(`\\b${dep}\\b`));
 	}
@@ -370,7 +373,7 @@ test('model helpers validate tags, IPs, MACs, allow-list matching, and filter ch
 	const env = createMockDom();
 	const model = loadLuciModule(path.join(RES, 'adblock-dashboard', 'model.js'), env);
 
-	assert.equal(model.PAGE_SIZE, 100);
+	assert.equal(model.PAGE_SIZE, 50);
 	assert.equal(model.cleanHostname('---'), '');
 	assert.equal(model.cleanHostname('*'), '');
 	assert.equal(model.cleanHostname('Pixel-9'), 'Pixel-9');
@@ -440,7 +443,10 @@ test('dashboard view renders 4 status-only columns, scoped CSS, filters, paginat
 			queries: [{ domain: 'example.com', count: 60, allowlisted: false }],
 			blocked: [{ domain: 'ads.example.com', count: 35, allowlisted: false }],
 			rewritten: [{ domain: 'forcesafesearch.google.com', count: 15, allowlisted: false }],
-			clients: [{ id: 'aa:bb:cc:dd:ee:01', name: 'Pixel-9', ip: '192.168.1.10', source: 'static', tags: ['Mobile'], total: 100, blocked: 35 }]
+			clients: [
+				{ id: 'aa:bb:cc:dd:ee:01', name: 'Pixel-9', ip: '192.168.1.10', source: 'static', tags: ['Mobile'], total: 100, blocked: 35 },
+				{ id: '11:22:33:44:55:66', name: 'Living TV', ip: '192.168.1.20', source: 'custom', tags: ['IoT'], total: 80, blocked: 0 }
+			]
 		},
 		devices: [
 			{ id: 'aa:bb:cc:dd:ee:01', name: 'Pixel-9', ip: '192.168.1.10', mac: 'aa:bb:cc:dd:ee:01', source: 'static', tags: ['Mobile'], total: 100, blocked: 35 },
@@ -451,7 +457,7 @@ test('dashboard view renders 4 status-only columns, scoped CSS, filters, paginat
 		meta: {
 			installed: true, enabled: true, dns: 'dnsmasq.servers', logqueries: 'extra',
 			log_size: 128, log_ok: true, truncated: false, updated_at: 1700000000,
-			total_filtered: 245, page: (args && args[0]) || 1, page_size: 100, total_pages: 3
+			total_filtered: 245, page: (args && args[0]) || 1, page_size: 50, total_pages: 5
 		},
 		rows: sampleRows
 	});
@@ -500,12 +506,27 @@ test('dashboard view renders 4 status-only columns, scoped CSS, filters, paginat
 	const headers = root.querySelectorAll('th').map((th) => th.textContent);
 	assert.deepEqual(headers, ['Device', 'URL', 'Response', 'Status']);
 
-	const statusPills = root.querySelectorAll('.abfd-status-pill');
+	const statusPills = root.querySelector('tbody').querySelectorAll('.abfd-status-pill');
 	assert.equal(statusPills.length, 4);
 	assert.ok(statusPills[0].classList.contains('is-blocked'));
 	assert.ok(statusPills[1].classList.contains('is-rewritten'));
 	assert.ok(statusPills[2].classList.contains('is-allowed'));
 	assert.ok(statusPills[3].classList.contains('is-allowed'));
+
+	// Verify Top Devices uses green/red number-only pills instead of "(N blk)"
+	const clientCounts = root.querySelectorAll('.abfd-rank-counts');
+	assert.equal(clientCounts.length, 2);
+	const firstClientPills = clientCounts[0].querySelectorAll('.abfd-status-pill');
+	assert.equal(firstClientPills.length, 2);
+	assert.ok(firstClientPills[0].classList.contains('is-allowed'));
+	assert.equal(firstClientPills[0].textContent, '65');
+	assert.ok(firstClientPills[1].classList.contains('is-blocked'));
+	assert.equal(firstClientPills[1].textContent, '35');
+	const secondClientPills = clientCounts[1].querySelectorAll('.abfd-status-pill');
+	assert.equal(secondClientPills.length, 1);
+	assert.ok(secondClientPills[0].classList.contains('is-allowed'));
+	assert.equal(secondClientPills[0].textContent, '80');
+	assert.equal(/\bblk\b/.test(root.textContent), false);
 
 	// Verify IP-only row with neighbor-table MAC shows MAC subtitle
 	const bodyRows = root.querySelector('tbody').querySelectorAll('tr');
@@ -517,10 +538,11 @@ test('dashboard view renders 4 status-only columns, scoped CSS, filters, paginat
 		assert.equal(statusCell.querySelectorAll('button').length, 0, 'status cell must stay status-only');
 	}
 
-	// Verify pagination range and page size 100
-	assert.match(root.querySelector('.abfd-pagination').textContent, /Showing 1–100 of 245 queries/);
-	assert.match(root.querySelector('.abfd-page-info').textContent, /Page 1 of 3/);
-	assert.equal(queryCalls[0][1], 100);
+	// Verify pagination range and page size 50
+	assert.match(root.querySelector('.abfd-pagination').textContent, /Showing 1–50 of 245 queries/);
+	assert.match(root.querySelector('.abfd-page-info').textContent, /Page 1 of 5/);
+	assert.equal(queryCalls[0][1], 50);
+	assert.equal(queryCalls[0][8], true, 'hide_noise defaults to true on initial load');
 
 	// Navigate to page 2
 	const nextBtn = root.querySelectorAll('.cbi-button').find((b) => b.textContent.includes('Next'));
@@ -537,13 +559,20 @@ test('dashboard view renders 4 status-only columns, scoped CSS, filters, paginat
 	assert.equal(lastSearch[0], 1);
 	assert.equal(lastSearch[2], 'tag:iot');
 
-	// Verify Hide PTR / localhost chip toggles hide_noise and resets to page 1
+	// Verify Hide PTR / localhost chip defaults active and toggles hide_noise
 	const hideBtn = root.querySelectorAll('.abfd-chip').find((b) => b.textContent === 'Hide PTR / localhost');
 	assert.ok(hideBtn, 'renders Hide PTR / localhost chip');
+	assert.equal(hideBtn.classList.contains('is-active'), true, 'Hide PTR / localhost is enabled by default');
+	hideBtn.click();
+	await Promise.resolve();
+	assert.equal(queryCalls[queryCalls.length - 1][0], 1);
+	assert.equal(queryCalls[queryCalls.length - 1][8], false);
+	assert.equal(hideBtn.classList.contains('is-active'), false);
 	hideBtn.click();
 	await Promise.resolve();
 	assert.equal(queryCalls[queryCalls.length - 1][0], 1);
 	assert.equal(queryCalls[queryCalls.length - 1][8], true);
+	assert.equal(hideBtn.classList.contains('is-active'), true);
 
 	// Verify Manage Tags modal saves custom tags via isolated RPCD method
 	const manageBtn = root.querySelectorAll('.cbi-button').find((b) => b.textContent === 'Manage Tags');
@@ -585,7 +614,7 @@ test('dashboard displays RAM-only guidance banner when logqueries is disabled', 
 				devices: [],
 				tags: [],
 				allowlist: [],
-				meta: { installed: true, enabled: true, dns: 'dnsmasq.servers', logqueries: 'off', log_size: 64, log_ok: true, truncated: false, updated_at: 1700000000, total_filtered: 0, page: 1, page_size: 100, total_pages: 1 },
+				meta: { installed: true, enabled: true, dns: 'dnsmasq.servers', logqueries: 'off', log_size: 64, log_ok: true, truncated: false, updated_at: 1700000000, total_filtered: 0, page: 1, page_size: 50, total_pages: 1 },
 				rows: []
 			})
 		},
@@ -609,7 +638,7 @@ test('dashboard displays RAM-only guidance banner when logqueries is disabled', 
 			devices: [],
 			tags: [],
 			allowlist: [],
-			meta: { installed: true, enabled: true, dns: 'dnsmasq.servers', logqueries: 'extra', source: 'fallback', log_size: 131072, log_ok: true, truncated: true, updated_at: 1700000000, total_filtered: 42, page: 1, page_size: 100, total_pages: 1 },
+			meta: { installed: true, enabled: true, dns: 'dnsmasq.servers', logqueries: 'extra', source: 'fallback', log_size: 131072, log_ok: true, truncated: true, updated_at: 1700000000, total_filtered: 42, page: 1, page_size: 50, total_pages: 1 },
 			rows: []
 		}
 	}, { usePoll: false });

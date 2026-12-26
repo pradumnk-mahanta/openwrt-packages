@@ -4,7 +4,7 @@
 // ubus object luci.adblock_dashboard, loaded by rpcd-mod-ucode:
 //   status             - adblock-fast state, dnsmasq logqueries mode, RAM log_size, read-only allowed_domain list
 //   stats              - lightweight total counts (collector ubus first, bounded -l 12000 fallback)
-//   query              - 100-row paginated query log + summary + top-N + devices + tags
+//   query              - 50-row paginated query log + summary + top-N + devices + tags
 //                        (collector ubus first with retroactive device/tag resolution; bounded fallback)
 //   tags               - custom device tag/label overrides from /etc/config/adblock-dashboard
 //   set_device_tags    - write isolated custom label/tags to /etc/config/adblock-dashboard
@@ -31,7 +31,7 @@ const MAX_PENDING = 96;
 const MAX_ANSWERS = 3;
 const MAX_TOP = 10;
 const MAX_DEVICES = 200;
-const MAX_PAGE_SIZE = 100;
+const MAX_PAGE_SIZE = 50;
 const MAX_TAGS_PER_DEVICE = 8;
 const MAX_FILE_BYTES = 262144;
 const MAX_STICKY_HIGH = 2048;
@@ -1586,7 +1586,7 @@ function filter_rows(rows, args) {
 	let tag = (type(args.tag) == 'string') ? lc(trim(args.tag)) : '';
 	let domain = (type(args.domain) == 'string') ? norm_domain(args.domain) : '';
 	let allowlist = (type(args.allowlist) == 'string') ? lc(trim(args.allowlist)) : 'all';
-	let hide_noise = !!args.hide_noise;
+	let hide_noise = (args.hide_noise == null) ? true : !!args.hide_noise;
 	let search = (type(args.search) == 'string') ? lc(trim(args.search)) : '';
 	let tokens = length(search) ? filter(split(search, RE_SPACES), (t) => length(t) > 0) : [];
 
@@ -1973,14 +1973,14 @@ const methods = {
 	query: {
 		args: {
 			page: 1,
-			page_size: 100,
+			page_size: 50,
 			search: '',
 			status: 'all',
 			device: '',
 			tag: '',
 			domain: '',
 			allowlist: 'all',
-			hide_noise: false
+			hide_noise: true
 		},
 		call: function(req) {
 			let args = req.args ?? {};
@@ -2008,7 +2008,7 @@ const methods = {
 				filter_ips,
 				use_filter_ips,
 				token_ips,
-				hide_noise: !!args.hide_noise
+				hide_noise: (args.hide_noise == null) ? true : !!args.hide_noise
 			});
 			if (col)
 				return merge_collector_response(col, cfg, ctx);
