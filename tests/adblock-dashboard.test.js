@@ -338,8 +338,13 @@ test('package layout, LF line endings, metadata, ACL isolation, and security con
 	assert.ok(pkg, 'feed.json contains luci-app-adblock-fast-dashboard');
 	assert.match(ucode, /all\.config/, 'matches adblock-fast config section regardless of type alias');
 	assert.match(collector, /all\.config/, 'collector matches adblock-fast config section regardless of type alias');
+	assert.match(ucode, /function eui64_mac\(ip\)/, 'decodes EUI-64 IPv6 addresses to MAC');
+	assert.match(ucode, /MAX_STICKY_HIGH\s*=\s*2048[\s\S]*MAX_STICKY_LOW\s*=\s*1024/, 'bounds sticky IP-to-MAC cache with hysteresis');
+	assert.match(ucode, /function is_noise_row\(row\)/, 'supports hiding PTR/localhost noise rows');
+	assert.match(collector, /function is_noise_row\(row\)/, 'collector filters PTR/localhost rows server-side');
+	assert.match(collector, /hide_noise:\s*false/, 'collector exposes hide_noise query arg');
 	assert.equal(pkg.local.arch, 'noarch');
-	assert.equal(pkg.local.revision, 8);
+	assert.equal(pkg.local.revision, 9);
 	for (const dep of ['luci-base', 'rpcd-mod-ucode', 'ucode', 'ucode-mod-fs', 'ucode-mod-uci', 'ucode-mod-ubus', 'ucode-mod-uloop']) {
 		assert.match(pkg.local.depends, new RegExp(`\\b${dep}\\b`));
 	}
@@ -388,11 +393,12 @@ test('model helpers validate tags, IPs, MACs, allow-list matching, and filter ch
 	assert.equal(model.describeSource('static'), 'Static DHCP');
 
 	const chips = model.buildActiveFilterChips(
-		{ status: 'blocked', allowlist: 'only', device: 'aa:bb:cc:dd:ee:ff', tag: 'IoT', domain: 'ads.test', search: 'pixel' },
+		{ status: 'blocked', allowlist: 'only', hide_noise: true, device: 'aa:bb:cc:dd:ee:ff', tag: 'IoT', domain: 'ads.test', search: 'pixel' },
 		[{ id: 'aa:bb:cc:dd:ee:ff', name: 'Pixel-9' }]
 	);
-	assert.equal(chips.length, 6);
-	assert.equal(chips[2].label, 'Device: Pixel-9');
+	assert.equal(chips.length, 7);
+	assert.equal(chips[2].label, 'Hiding PTR / localhost');
+	assert.equal(chips[3].label, 'Device: Pixel-9');
 });
 
 test('dashboard view renders 4 status-only columns, scoped CSS, filters, pagination, tag modal, and poll teardown', async () => {
@@ -530,6 +536,14 @@ test('dashboard view renders 4 status-only columns, scoped CSS, filters, paginat
 	const lastSearch = queryCalls[queryCalls.length - 1];
 	assert.equal(lastSearch[0], 1);
 	assert.equal(lastSearch[2], 'tag:iot');
+
+	// Verify Hide PTR / localhost chip toggles hide_noise and resets to page 1
+	const hideBtn = root.querySelectorAll('.abfd-chip').find((b) => b.textContent === 'Hide PTR / localhost');
+	assert.ok(hideBtn, 'renders Hide PTR / localhost chip');
+	hideBtn.click();
+	await Promise.resolve();
+	assert.equal(queryCalls[queryCalls.length - 1][0], 1);
+	assert.equal(queryCalls[queryCalls.length - 1][8], true);
 
 	// Verify Manage Tags modal saves custom tags via isolated RPCD method
 	const manageBtn = root.querySelectorAll('.cbi-button').find((b) => b.textContent === 'Manage Tags');

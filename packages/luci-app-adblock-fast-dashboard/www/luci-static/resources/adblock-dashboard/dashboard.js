@@ -25,7 +25,7 @@ const callStats = rpc.declare({
 const callQuery = rpc.declare({
 	object: 'luci.adblock_dashboard',
 	method: 'query',
-	params: ['page', 'page_size', 'search', 'status', 'device', 'tag', 'domain', 'allowlist'],
+	params: ['page', 'page_size', 'search', 'status', 'device', 'tag', 'domain', 'allowlist', 'hide_noise'],
 	expect: { '': {} }
 });
 
@@ -118,7 +118,8 @@ function fetchQuery(params) {
 		p.device || '',
 		p.tag || '',
 		p.domain || '',
-		p.allowlist || 'all'
+		p.allowlist || 'all',
+		!!p.hide_noise
 	)).then(
 		(res) => {
 			if (!res || typeof res !== 'object' || !res.meta || !res.summary) {
@@ -154,7 +155,8 @@ function createController(initial, opts) {
 			device: '',
 			tag: '',
 			domain: '',
-			allowlist: 'all'
+			allowlist: 'all',
+			hide_noise: false
 		},
 		topTab: 'queries',
 		allowlistOpen: false,
@@ -344,6 +346,18 @@ function createController(initial, opts) {
 			reload();
 		}
 	});
+	const chipHideNoise = el('button', {
+		type: 'button',
+		class: 'abfd-chip',
+		text: 'Hide PTR / localhost',
+		title: 'Hide reverse DNS (PTR / in-addr.arpa / ip6.arpa) and localhost queries from the table',
+		onClick: () => {
+			state.filters.hide_noise = !state.filters.hide_noise;
+			state.filters.page = 1;
+			renderFilterControls();
+			reload();
+		}
+	});
 
 	const activeFiltersEl = el('div', { class: 'abfd-active-filters hidden' });
 	const tbody = el('tbody');
@@ -378,7 +392,7 @@ function createController(initial, opts) {
 				el('div', { class: 'abfd-toolbar-row' }, [
 					el('div', { class: 'abfd-search-wrap' }, [searchInput, searchClearBtn]),
 					el('div', { class: 'abfd-chip-strip' }, [
-						chipAll, chipAllowed, chipBlocked, chipRewritten, chipAllowlisted
+						chipAll, chipAllowed, chipBlocked, chipRewritten, chipAllowlisted, chipHideNoise
 					])
 				]),
 				activeFiltersEl
@@ -551,6 +565,7 @@ function createController(initial, opts) {
 	function clearFilterKind(kind) {
 		if (kind === 'status') state.filters.status = 'all';
 		else if (kind === 'allowlist') state.filters.allowlist = 'all';
+		else if (kind === 'hide_noise') state.filters.hide_noise = false;
 		else if (kind === 'device') state.filters.device = '';
 		else if (kind === 'tag') state.filters.tag = '';
 		else if (kind === 'domain') state.filters.domain = '';
@@ -567,6 +582,7 @@ function createController(initial, opts) {
 	function clearAllFilters() {
 		state.filters.status = 'all';
 		state.filters.allowlist = 'all';
+		state.filters.hide_noise = false;
 		state.filters.device = '';
 		state.filters.tag = '';
 		state.filters.domain = '';
@@ -840,6 +856,7 @@ function createController(initial, opts) {
 		chipBlocked.classList.toggle('is-active', state.filters.status === 'blocked');
 		chipRewritten.classList.toggle('is-active', state.filters.status === 'rewritten');
 		chipAllowlisted.classList.toggle('is-active', state.filters.allowlist === 'only');
+		chipHideNoise.classList.toggle('is-active', !!state.filters.hide_noise);
 
 		const chips = model.buildActiveFilterChips(state.filters, state.data && state.data.devices);
 		if (!chips.length) {

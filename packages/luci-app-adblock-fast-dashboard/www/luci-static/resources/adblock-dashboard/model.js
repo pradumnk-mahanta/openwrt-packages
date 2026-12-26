@@ -163,6 +163,9 @@ function buildActiveFilterChips(filters, devices) {
 	else if (filters.allowlist === 'exclude') {
 		chips.push({ kind: 'allowlist', label: 'Exclude allow-listed' });
 	}
+	if (filters.hide_noise) {
+		chips.push({ kind: 'hide_noise', label: 'Hiding PTR / localhost' });
+	}
 	if (filters.device) {
 		const match = Array.isArray(devices) ? devices.find((d) => d && (d.id === filters.device || d.ip === filters.device)) : null;
 		chips.push({ kind: 'device', label: 'Device: ' + (match ? match.name : filters.device) });

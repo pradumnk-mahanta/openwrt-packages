@@ -984,6 +984,20 @@ function row_matches_token(row, token, match_ip_set) {
 	return false;
 }
 
+function is_noise_row(row) {
+	if (!row)
+		return false;
+	if (uc(row.qtype ?? '') == 'PTR')
+		return true;
+	let d = row.domain ?? '';
+	if (length(d) > 13 && substr(d, length(d) - 13) == '.in-addr.arpa')
+		return true;
+	if (length(d) > 9 && substr(d, length(d) - 9) == '.ip6.arpa')
+		return true;
+	let cip = canon_ip(row.client_ip ?? '');
+	return (cip == '127.0.0.1' || cip == '0:0:0:0:0:0:0:1');
+}
+
 const ubus_methods = {
 	stats: {
 		call: function() {
@@ -1012,7 +1026,8 @@ const ubus_methods = {
 			allowlist: 'all',
 			filter_ips: [],
 			use_filter_ips: false,
-			token_ips: {}
+			token_ips: {},
+			hide_noise: false
 		},
 		call: function(req) {
 			let args = req.args ?? {};
@@ -1026,6 +1041,7 @@ const ubus_methods = {
 			let search = (type(args.search) == 'string') ? lc(trim(args.search)) : '';
 			let tokens = length(search) ? filter(split(search, RE_SPACES), (t) => length(t) > 0) : [];
 			let use_fips = !!args.use_filter_ips;
+			let hide_noise = !!args.hide_noise;
 			let fip_set = {};
 			if (use_fips) {
 				for (let ip in to_list(args.filter_ips))
@@ -1034,7 +1050,7 @@ const ubus_methods = {
 			let token_ips = (type(args.token_ips) == 'object') ? args.token_ips : {};
 
 			let has_filter = (status != 'all' && status != '') || length(domain) > 0 ||
-				(allowlist == 'only' || allowlist == 'exclude') || use_fips || length(tokens) > 0;
+				(allowlist == 'only' || allowlist == 'exclude') || use_fips || hide_noise || length(tokens) > 0;
 
 			let total_filtered = 0;
 			let page_rows = [];
@@ -1075,6 +1091,8 @@ const ubus_methods = {
 				if (!row)
 					continue;
 				if (status != 'all' && status != '' && row.status != status)
+					continue;
+				if (hide_noise && is_noise_row(row))
 					continue;
 				if (use_fips && !fip_set[canon_ip(row.client_ip)])
 					continue;

@@ -34,6 +34,8 @@ const MAX_DEVICES = 200;
 const MAX_PAGE_SIZE = 100;
 const MAX_TAGS_PER_DEVICE = 8;
 const MAX_FILE_BYTES = 262144;
+const MAX_STICKY_HIGH = 2048;
+const MAX_STICKY_LOW = 1024;
 const CACHE_TTL_S = 9;
 const DEVICE_CACHE_TTL_S = 15;
 
@@ -63,6 +65,8 @@ let log_cache = null;
 let dev_cache = null;
 let ubus_conn = null;
 let tag_rev = 0;
+let sticky_ip_mac = {};
+let sticky_seq = 0;
 
 function now_sec() {
 	let c = clock(true);
@@ -353,6 +357,60 @@ function set_device_entry(ip_map, ip, name, mac, source, prio) {
 	}
 }
 
+function eui64_mac(ip) {
+	let ck = canon_ip(ip);
+	if (!length(ck) || index(ck, ':') < 0)
+		return '';
+	let parts = split(ck, ':');
+	if (length(parts) != 8)
+		return '';
+	let iid = sprintf('%04x%04x%04x%04x', hex(parts[4]), hex(parts[5]), hex(parts[6]), hex(parts[7]));
+	if (substr(iid, 6, 4) != 'fffe')
+		return '';
+	let b0 = hex(substr(iid, 0, 2)) ^ 2;
+	if ((b0 & 1) == 1)
+		return '';
+	let mac = sprintf('%02x:%s:%s:%s:%s:%s',
+		b0,
+		substr(iid, 2, 2),
+		substr(iid, 4, 2),
+		substr(iid, 10, 2),
+		substr(iid, 12, 2),
+		substr(iid, 14, 2));
+	return (mac != '00:00:00:00:00:00') ? mac : '';
+}
+
+function record_sticky_ip_mac(ip, mac) {
+	let ck = canon_ip(ip);
+	let nmac = norm_mac(mac);
+	if (!length(ck) || !length(nmac))
+		return;
+	sticky_ip_mac[ck] = { mac: nmac, last_seen: ++sticky_seq };
+	if (length(sticky_ip_mac) <= MAX_STICKY_HIGH)
+		return;
+	let arr = [];
+	for (let k, v in sticky_ip_mac)
+		push(arr, [ k, v.last_seen ?? 0 ]);
+	sort(arr, (a, b) => a[1] - b[1]);
+	let drop = length(arr) - MAX_STICKY_LOW;
+	for (let i = 0; i < drop; i++)
+		delete sticky_ip_mac[arr[i][0]];
+}
+
+function is_noise_row(row) {
+	if (!row)
+		return false;
+	if (uc(row.qtype ?? '') == 'PTR')
+		return true;
+	let d = row.domain ?? '';
+	if (length(d) > 13 && substr(d, length(d) - 13) == '.in-addr.arpa')
+		return true;
+	if (length(d) > 9 && substr(d, length(d) - 9) == '.ip6.arpa')
+		return true;
+	let cip = canon_ip(row.ip ?? row.client_ip ?? '');
+	return (cip == '127.0.0.1' || cip == '0:0:0:0:0:0:0:1');
+}
+
 function set_mac_name(mac_name, mac, name, source, prio) {
 	let nmac = norm_mac(mac);
 	let clean = clean_hostname(name);
@@ -449,6 +507,8 @@ function load_device_context(force) {
 			let primary_mac = length(macs) ? macs[0] : '';
 			if (length(ip))
 				set_device_entry(ip_map, ip, name, primary_mac, 'static', 10);
+			if (length(ip) && length(primary_mac))
+				record_sticky_ip_mac(ip, primary_mac);
 
 			for (let m in macs) {
 				set_mac_name(mac_name, m, name, 'static', 10);
@@ -482,6 +542,8 @@ function load_device_context(force) {
 				register_host_name(local_hosts, name, dnsmasq_domain);
 			if (length(mac) && length(ip) && !mac_ip[mac])
 				mac_ip[mac] = ip;
+			if (length(mac) && length(ip))
+				record_sticky_ip_mac(ip, mac);
 			if (length(mac) && length(name))
 				set_mac_name(mac_name, mac, name, 'lease', 20);
 			if (length(mac) && mac_name[mac]) {
@@ -558,6 +620,7 @@ function load_device_context(force) {
 				continue;
 			if (!mac_ip[mac])
 				mac_ip[mac] = ip;
+			record_sticky_ip_mac(ip, mac);
 			if (mac_name[mac])
 				set_device_entry(ip_map, ip, mac_name[mac].name, mac, mac_name[mac].source, mac_name[mac].prio);
 			else
@@ -569,10 +632,22 @@ function load_device_context(force) {
 	for (let pair in read_ipv6_neighbors()) {
 		let ip = pair[0];
 		let mac = pair[1];
+		record_sticky_ip_mac(ip, mac);
 		if (mac_name[mac])
 			set_device_entry(ip_map, ip, mac_name[mac].name, mac, mac_name[mac].source, mac_name[mac].prio);
 		else
 			set_device_entry(ip_map, ip, '', mac, 'ip', 99);
+	}
+
+	// Re-apply sticky in-RAM IP -> MAC entries for recently rotated IPv6 addresses.
+	for (let ck, rec in sticky_ip_mac) {
+		if (!ip_map[ck]) {
+			let smac = rec.mac;
+			if (mac_name[smac])
+				set_device_entry(ip_map, ck, mac_name[smac].name, smac, mac_name[smac].source, mac_name[smac].prio);
+			else
+				set_device_entry(ip_map, ck, '', smac, 'ip', 99);
+		}
 	}
 
 	// Propagate hostnames learned from odhcpd, /etc/hosts, or config domain across
@@ -601,6 +676,7 @@ function load_device_context(force) {
 
 	let ctx = {
 		ip_map,
+		mac_name,
 		local_hosts,
 		local_domains,
 		dnsmasq_domain,
@@ -633,6 +709,15 @@ function resolve_device(raw_ip, ctx) {
 	let mac = auto ? auto.mac : '';
 	let auto_name = (auto && length(auto.name)) ? auto.name : '';
 	let auto_source = auto ? auto.source : 'ip';
+
+	if (!length(mac) && length(ip_key)) {
+		let sticky = sticky_ip_mac[ip_key];
+		mac = sticky ? sticky.mac : eui64_mac(ip_key);
+	}
+	if (!length(auto_name) && length(mac) && ctx.mac_name && ctx.mac_name[mac]) {
+		auto_name = ctx.mac_name[mac].name;
+		auto_source = ctx.mac_name[mac].source;
+	}
 
 	let custom = (length(mac) && ctx.custom.by_mac[mac]) ? ctx.custom.by_mac[mac] : ((length(ip_key) && ctx.custom.by_ip[ip_key]) ? ctx.custom.by_ip[ip_key] : null);
 	let label = (custom && length(custom.label)) ? custom.label : '';
@@ -1501,15 +1586,18 @@ function filter_rows(rows, args) {
 	let tag = (type(args.tag) == 'string') ? lc(trim(args.tag)) : '';
 	let domain = (type(args.domain) == 'string') ? norm_domain(args.domain) : '';
 	let allowlist = (type(args.allowlist) == 'string') ? lc(trim(args.allowlist)) : 'all';
+	let hide_noise = !!args.hide_noise;
 	let search = (type(args.search) == 'string') ? lc(trim(args.search)) : '';
 	let tokens = length(search) ? filter(split(search, RE_SPACES), (t) => length(t) > 0) : [];
 
-	if ((status == 'all' || status == '') && !length(device) && !length(tag) && !length(domain) && (allowlist == 'all' || allowlist == '') && !length(tokens))
+	if ((status == 'all' || status == '') && !length(device) && !length(tag) && !length(domain) && (allowlist == 'all' || allowlist == '') && !hide_noise && !length(tokens))
 		return rows;
 
 	let out = [];
 	for (let row in rows) {
 		if (status != 'all' && status != '' && row.status != status)
+			continue;
+		if (hide_noise && is_noise_row(row))
 			continue;
 		if (length(device) && lc(row.device_id) != device && lc(row.ip) != device)
 			continue;
@@ -1891,7 +1979,8 @@ const methods = {
 			device: '',
 			tag: '',
 			domain: '',
-			allowlist: 'all'
+			allowlist: 'all',
+			hide_noise: false
 		},
 		call: function(req) {
 			let args = req.args ?? {};
@@ -1918,7 +2007,8 @@ const methods = {
 				allowlist: (type(args.allowlist) == 'string') ? args.allowlist : 'all',
 				filter_ips,
 				use_filter_ips,
-				token_ips
+				token_ips,
+				hide_noise: !!args.hide_noise
 			});
 			if (col)
 				return merge_collector_response(col, cfg, ctx);
