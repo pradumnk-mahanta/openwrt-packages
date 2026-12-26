@@ -46,6 +46,8 @@ def missing_feed_reason(config, feed_dir):
         apk_names = [path.name for path in arch_dir.glob("*.apk") if path.is_file()]
         for package in config["packages"]:
             name = package["name"]
+            if "assets" in package and arch not in package["assets"] and "noarch" not in package["assets"]:
+                continue
             if "binary" in package or "local" in package:
                 spec = package.get("binary") or package["local"]
                 expected = f"{name}-{package['version']}-r{spec['revision']}.apk"

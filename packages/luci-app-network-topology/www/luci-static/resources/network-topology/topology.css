@@ -256,11 +256,19 @@ body.dark .nt-topo-root {
 
 /* ── Topology stage, SVG wires, Canvas optical flow ── */
 .nt-topology { container-type: inline-size; }
+.nt-topo-scroll {
+	overflow-x: auto;
+	overflow-y: visible;
+	overscroll-behavior-x: contain;
+	padding-bottom: 2px;
+	scrollbar-width: thin;
+}
 .nt-topo-stage {
 	position: relative;
 	isolation: isolate;
 	padding: 4px 2px;
 }
+.nt-topo-stage.is-expanded { min-width: 1020px; }
 .nt-topo-wires {
 	position: absolute;
 	inset: 0;
@@ -297,7 +305,7 @@ body.dark .nt-topo-root {
 }
 .nt-topo-pin.is-active { stroke: var(--c, var(--nt-accent)); }
 
-/* 4-column desktop flow */
+/* 4-column desktop flow (+ expandable 5th device column on click) */
 .nt-topo-grid {
 	position: relative;
 	z-index: 2;
@@ -306,8 +314,12 @@ body.dark .nt-topo-root {
 	align-items: center;
 	gap: 12px clamp(18px, 3cqi, 34px);
 }
+.nt-topo-stage.is-expanded .nt-topo-grid {
+	grid-template-columns: minmax(156px, 0.85fr) minmax(110px, 0.55fr) minmax(176px, 0.95fr) minmax(240px, 1.3fr) minmax(230px, 1.15fr);
+}
 .nt-topo-col { min-width: 0; display: flex; flex-direction: column; gap: 10px; }
 .nt-topo-col-link { align-items: center; justify-content: center; }
+.nt-topo-col-devices { gap: 8px; align-self: center; }
 
 /* Nodes (inherits active theme surfaces; explicit button resets avoid global theme overrides) */
 .nt-topo-root .nt-topo-node {
@@ -525,6 +537,7 @@ body.dark .nt-topo-root {
 	transition: background-color 0.15s;
 }
 .nt-topo-root button.nt-topo-branch-head:hover { background: var(--nt-hover); border-radius: 8px; box-shadow: none; }
+.nt-topo-root button.nt-topo-branch-head.is-expanded { background: var(--nt-accent-soft); border-radius: 8px; }
 .nt-topo-root button.nt-topo-branch-head:focus-visible { outline: 2px solid var(--nt-ring); border-radius: 8px; }
 .nt-topo-branch-title { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 500; min-width: 0; max-width: 100%; }
 .nt-topo-gen { color: var(--nt-text-2); font-size: 11px; font-weight: 500; white-space: nowrap; }
@@ -561,12 +574,26 @@ body.dark .nt-topo-root {
 	transition: background-color 0.15s, transform 0.12s var(--nt-ease);
 }
 .nt-topo-root button.nt-topo-row:hover { background: var(--nt-hover); box-shadow: none; }
+.nt-topo-root button.nt-topo-row.is-expanded { background: var(--nt-accent-soft); }
 .nt-topo-root button.nt-topo-row:active { transform: scale(0.99); }
 .nt-topo-root button.nt-topo-row:focus-visible { outline: 2px solid var(--nt-ring); outline-offset: 0; }
 .nt-topo-root button.nt-topo-row.is-off { opacity: 0.56; }
 
 .nt-topo-row-main { flex: 1 1 auto; min-width: 0; display: inline-flex; align-items: center; gap: 6px; }
 .nt-topo-row-name { min-width: 0; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.nt-topo-switch-ico { display: inline-flex; width: 13px; height: 13px; color: var(--nt-accent); flex: none; }
+.nt-topo-switch-ico svg { width: 13px; height: 13px; }
+.nt-topo-switch-pill {
+	flex: none;
+	padding: 1px 6px;
+	border-radius: 999px;
+	background: var(--nt-accent-soft);
+	color: var(--nt-accent);
+	font-size: 10.5px;
+	font-weight: 500;
+	line-height: 1.4;
+	white-space: nowrap;
+}
 .nt-topo-speed {
 	flex: none;
 	padding: 1px 6px;
@@ -620,6 +647,91 @@ body.dark .nt-topo-root {
 }
 .nt-topo-net { padding: 10px 12px; }
 .nt-topo-net .nt-topo-branch-rate:empty { display: none; }
+
+/* Expanded 5th device column */
+.nt-topo-devices-head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	padding: 2px 4px 4px;
+}
+.nt-topo-devices-head-main {
+	min-width: 0;
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+}
+.nt-topo-devices-title-row {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	min-width: 0;
+}
+.nt-topo-devices-title {
+	font-size: 12.5px;
+	font-weight: 600;
+	color: var(--nt-text);
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+.nt-topo-root button.nt-topo-devices-close {
+	flex: none;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 24px;
+	height: 24px;
+	margin: 0;
+	padding: 0;
+	border: 1px solid var(--nt-border);
+	border-radius: 999px;
+	background: var(--nt-panel-bg);
+	box-shadow: none;
+	color: var(--nt-text-2);
+	cursor: pointer;
+	transition: background-color 0.15s, color 0.15s;
+}
+.nt-topo-root button.nt-topo-devices-close:hover {
+	background: var(--nt-hover);
+	color: var(--nt-text);
+	box-shadow: none;
+}
+.nt-topo-root button.nt-topo-devices-close:focus-visible { outline: 2px solid var(--nt-ring); }
+.nt-topo-root button.nt-topo-devices-close svg { width: 13px; height: 13px; }
+.nt-topo-devices-list { display: flex; flex-direction: column; gap: 7px; }
+.nt-topo-devices-empty {
+	padding: 12px;
+	border: 1px dashed var(--nt-border);
+	border-radius: 10px;
+	color: var(--nt-text-2);
+	font-size: 12px;
+	text-align: center;
+}
+.nt-topo-root .nt-topo-client {
+	padding: 8px 10px;
+	gap: 9px;
+	cursor: default;
+	border-color: color-mix(in srgb, var(--c, var(--nt-border)) 35%, var(--nt-border));
+	background: var(--nt-elevated);
+}
+.nt-topo-root .nt-topo-client:hover {
+	background: var(--nt-elevated);
+	border-color: color-mix(in srgb, var(--c, var(--nt-border-strong)) 55%, var(--nt-border));
+}
+.nt-topo-client-meta {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 4px;
+	margin-top: 2px;
+}
+.nt-topo-client-rate {
+	color: var(--nt-text-2);
+	font-size: 10.5px;
+	white-space: nowrap;
+}
 
 /* ── Discovered Devices toolbar & list ── */
 .nt-clients { padding: 16px 20px; container-type: inline-size; }
@@ -835,6 +947,12 @@ body.dark .nt-topo-root {
 .nt-avatar.nt-avatar-brand.inv { background-color: var(--nt-text); color: var(--nt-panel-bg); }
 .nt-avatar .nt-logo { width: 16px; height: 16px; fill: currentColor; }
 .nt-avatar b { font-size: 14px; font-weight: 700; line-height: 1; text-transform: none; }
+.nt-avatar b.is-multi { font-size: 11px; letter-spacing: -0.03em; }
+.nt-avatar.sm { width: 28px; height: 28px; font-size: 12px; }
+.nt-avatar.sm svg { width: 14px; height: 14px; }
+.nt-avatar.sm .nt-logo { width: 14px; height: 14px; }
+.nt-avatar.sm b { font-size: 12px; }
+.nt-avatar.sm b.is-multi { font-size: 9.5px; letter-spacing: -0.03em; }
 .nt-avatar.nt-type { background: var(--nt-muted); color: var(--nt-text-2); }
 
 .nt-empty {
@@ -862,44 +980,44 @@ body.dark .nt-topo-root {
 
 /* ── Responsive Topology breakpoints ── */
 @container (max-width: 760px) {
-	.nt-topo-grid {
+	.nt-topo-stage:not(.is-expanded) .nt-topo-grid {
 		grid-template-columns: minmax(180px, 0.92fr) minmax(220px, 1.35fr);
 		grid-template-rows: minmax(min-content, 1fr) auto minmax(min-content, 1fr);
 		align-items: center;
 		gap: 10px 30px;
 	}
-	.nt-topo-col-up { grid-column: 1; grid-row: 1; align-self: end; }
-	.nt-topo-col-link { grid-column: 1; grid-row: 2; align-self: center; align-items: stretch; padding-left: 34px; }
-	.nt-topo-col-router { grid-column: 1; grid-row: 3; align-self: start; }
-	.nt-topo-col-down { grid-column: 2; grid-row: 1 / 4; align-self: center; }
-	.nt-topo-extras { padding-left: 34px; }
-	.nt-topo-link { flex-direction: row; flex-wrap: wrap; justify-content: space-between; gap: 4px 10px; text-align: left; }
-	.nt-topo-link-meta { width: auto; padding-top: 0; border-top: 0; }
-	.nt-topo-rates { flex-direction: row; flex-wrap: wrap; gap: 2px 10px; }
-	.nt-topo-tunnel { margin-top: 0; }
+	.nt-topo-stage:not(.is-expanded) .nt-topo-col-up { grid-column: 1; grid-row: 1; align-self: end; }
+	.nt-topo-stage:not(.is-expanded) .nt-topo-col-link { grid-column: 1; grid-row: 2; align-self: center; align-items: stretch; padding-left: 34px; }
+	.nt-topo-stage:not(.is-expanded) .nt-topo-col-router { grid-column: 1; grid-row: 3; align-self: start; }
+	.nt-topo-stage:not(.is-expanded) .nt-topo-col-down { grid-column: 2; grid-row: 1 / 4; align-self: center; }
+	.nt-topo-stage:not(.is-expanded) .nt-topo-extras { padding-left: 34px; }
+	.nt-topo-stage:not(.is-expanded) .nt-topo-link { flex-direction: row; flex-wrap: wrap; justify-content: space-between; gap: 4px 10px; text-align: left; }
+	.nt-topo-stage:not(.is-expanded) .nt-topo-link-meta { width: auto; padding-top: 0; border-top: 0; }
+	.nt-topo-stage:not(.is-expanded) .nt-topo-rates { flex-direction: row; flex-wrap: wrap; gap: 2px 10px; }
+	.nt-topo-stage:not(.is-expanded) .nt-topo-tunnel { margin-top: 0; }
 }
 
 @container (max-width: 500px) {
-	.nt-topo-grid {
+	.nt-topo-stage:not(.is-expanded) .nt-topo-grid {
 		grid-template-columns: minmax(0, 1fr);
 		grid-template-rows: auto;
 		gap: 10px;
 	}
-	.nt-topo-col-up,
-	.nt-topo-col-link,
-	.nt-topo-col-router,
-	.nt-topo-col-down {
+	.nt-topo-stage:not(.is-expanded) .nt-topo-col-up,
+	.nt-topo-stage:not(.is-expanded) .nt-topo-col-link,
+	.nt-topo-stage:not(.is-expanded) .nt-topo-col-router,
+	.nt-topo-stage:not(.is-expanded) .nt-topo-col-down {
 		grid-column: auto;
 		grid-row: auto;
 		align-self: auto;
 	}
-	.nt-topo-extras { padding-left: 34px; }
-	.nt-topo-col-link { align-items: stretch; padding-left: 34px; }
-	.nt-topo-link { flex-direction: row; flex-wrap: wrap; justify-content: space-between; gap: 4px 10px; text-align: left; }
-	.nt-topo-link-meta { width: auto; padding-top: 0; border-top: 0; }
-	.nt-topo-rates { flex-direction: row; flex-wrap: wrap; gap: 2px 10px; }
-	.nt-topo-tunnel { margin-top: 0; }
-	.nt-topo-col-down { padding-left: 28px; }
+	.nt-topo-stage:not(.is-expanded) .nt-topo-extras { padding-left: 34px; }
+	.nt-topo-stage:not(.is-expanded) .nt-topo-col-link { align-items: stretch; padding-left: 34px; }
+	.nt-topo-stage:not(.is-expanded) .nt-topo-link { flex-direction: row; flex-wrap: wrap; justify-content: space-between; gap: 4px 10px; text-align: left; }
+	.nt-topo-stage:not(.is-expanded) .nt-topo-link-meta { width: auto; padding-top: 0; border-top: 0; }
+	.nt-topo-stage:not(.is-expanded) .nt-topo-rates { flex-direction: row; flex-wrap: wrap; gap: 2px 10px; }
+	.nt-topo-stage:not(.is-expanded) .nt-topo-tunnel { margin-top: 0; }
+	.nt-topo-stage:not(.is-expanded) .nt-topo-col-down { padding-left: 28px; }
 	.nt-topo-root button.nt-topo-row { min-height: 36px; }
 }
 

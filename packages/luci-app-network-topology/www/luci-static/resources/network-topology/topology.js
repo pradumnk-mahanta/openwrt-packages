@@ -91,6 +91,10 @@ const ICONS = {
 	printer: '<path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><path d="M6 9V3a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v6"/><rect x="6" y="14" width="12" height="8" rx="1"/>',
 	camera: '<path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3"/>',
 	nas: '<rect width="20" height="8" x="2" y="2" rx="2" ry="2"/><rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/>',
+	server: '<rect x="4" y="2" width="16" height="20" rx="2"/><path d="M8 6h8M8 10h8M12 17h.01"/>',
+	ap: '<circle cx="12" cy="12" r="2"/><path d="M8.5 8.5a5 5 0 0 0 0 7M15.5 8.5a5 5 0 0 1 0 7M5.6 5.6a9 9 0 0 0 0 12.8M18.4 5.6a9 9 0 0 1 0 12.8"/>',
+	switch: '<rect x="2" y="8" width="20" height="8" rx="2"/><path d="M6 12h.01M9.5 12h.01M13 12h.01M16.5 12h.01M12 8V4M8 4h8"/>',
+	projector: '<rect x="2" y="9" width="20" height="8" rx="2"/><circle cx="15" cy="13" r="2.2"/><path d="M6 13h3M6 17v2M18 17v2"/>',
 	iot: '<rect width="16" height="16" x="4" y="4" rx="2"/><rect width="6" height="6" x="9" y="9" rx="1"/><path d="M15 2v2M15 20v2M2 15h2M2 9h2M20 15h2M20 9h2M9 2v2M9 20v2"/>',
 	chevron: '<path d="m9 18 6-6-6-6"/>'
 };
@@ -1023,7 +1027,30 @@ function updateRates(prevMap, devs, now) {
 	return { next, rates };
 }
 
-function buildRadios(wireless, stations, devRates) {
+function summarizeDevice(d, deviceRates, fallbackRate) {
+	const mac = normMac(d && d.macaddr);
+	const dr = mac && deviceRates ? deviceRates.get(mac) : null;
+	const rate = dr && finite(dr.down) && finite(dr.up)
+		? { down: dr.down, up: dr.up }
+		: (fallbackRate && finite(fallbackRate.down) && finite(fallbackRate.up)
+			? { down: fallbackRate.down, up: fallbackRate.up }
+			: null);
+	return {
+		macaddr: mac || String((d && d.macaddr) || '').toLowerCase(),
+		hostname: cleanHostname(d && d.hostname),
+		ipaddr: (d && d.ipaddr) || '',
+		ip6addr: (d && d.ip6addr) || '',
+		expires: d ? d.expires : null,
+		lease: !!(d && d.lease),
+		active: !!(d && d.active),
+		wifi: d && d.wifi ? { band: d.wifi.band || null, signal: d.wifi.signal != null ? d.wifi.signal : null } : null,
+		wifiIfname: (d && d.wifiIfname) || null,
+		port: (d && d.port) || null,
+		rate
+	};
+}
+
+function buildRadios(wireless, stations, devRates, devices, deviceRates, ownMacs) {
 	const summary = wirelessSummary(wireless, stations);
 	const radioMap = new Map();
 	summary.rows.forEach((row) => {
@@ -1065,6 +1092,10 @@ function buildRadios(wireless, stations, devRates) {
 		}
 		if (row.on && row.clients != null)
 			grp.totalClients = (grp.totalClients == null ? 0 : grp.totalClients) + row.clients;
+		const rawClients = (row.on && row.ifname && Array.isArray(devices))
+			? devices.filter((d) => d && d.wifi && d.wifiIfname === row.ifname && (!ownMacs || !ownMacs.has(normMac(d.macaddr))))
+			: [];
+		const ssidDevices = rawClients.map((d) => summarizeDevice(d, deviceRates, rawClients.length === 1 ? sRate : null));
 		grp.ssids.push({
 			ifname: row.ifname,
 			ssid: row.ssid,
@@ -1075,17 +1106,19 @@ function buildRadios(wireless, stations, devRates) {
 			open: row.on && !row.encryption,
 			on: row.on,
 			clients: row.clients,
-			rate: sRate
+			rate: sRate,
+			devices: ssidDevices
 		});
 	});
 	return Array.from(radioMap.values());
 }
 
 function buildWired(opts) {
-	const { devices, fdb, crowded, fdbAvailable, devs, ifs, wireless, switches, wlNames, ownMacs, allUplinks, skipIfaces, mode, gwMac, gateways, devRates } = opts;
+	const { devices, fdb, crowded, fdbAvailable, devs, ifs, wireless, switches, wlNames, ownMacs, allUplinks, skipIfaces, mode, gwMac, gateways, devRates, deviceRates } = opts;
 	const uplinkPorts = uplinkPortSet(allUplinks);
 	const wiredDevices = devices ? devices.filter((d) => d && !d.wifi && !d.gateway && !ownMacs.has(normMac(d.macaddr))) : null;
 	const portGroups = new Map();
+	const allPortMacs = new Set();
 	const filterByFdb = fdbAvailable && fdbCoversWiredLan(ifs, devs, wlNames, skipIfaces, mode);
 	const attachedWired = [];
 	if (fdbAvailable && wiredDevices) {
@@ -1099,6 +1132,7 @@ function buildWired(opts) {
 			if (typeof port !== 'string' || !port || isWirelessDev(port, getOwn(devs, port), wlNames)) return;
 			if (uplinkPorts.has(port)) return;
 			attachedWired.push(d);
+			if (mac) allPortMacs.add(mac);
 			if (isSharedSwitchPort(switches, port)) return;
 			let pg = portGroups.get(port);
 			if (!pg) {
@@ -1109,16 +1143,31 @@ function buildWired(opts) {
 					speed: pd ? parseSpeed(pd.speed) : null,
 					carrier: pd ? pd.carrier !== false : null,
 					count: 0,
+					isSwitch: false,
 					macs: [],
+					_devices: [],
 					rate: pr ? { down: pr.tx, up: pr.rx } : null
 				};
 				portGroups.set(port, pg);
 			}
 			pg.count++;
+			pg.isSwitch = pg.count >= 2;
 			pg.macs.push(d.macaddr);
+			pg._devices.push(d);
 		});
 	}
-	const sortedPorts = Array.from(portGroups.values()).sort((a, b) => naturalCmp(a.port, b.port));
+	const sortedPorts = Array.from(portGroups.values())
+		.sort((a, b) => naturalCmp(a.port, b.port))
+		.map((pg) => ({
+			port: pg.port,
+			speed: pg.speed,
+			carrier: pg.carrier,
+			count: pg.count,
+			isSwitch: pg.count >= 2,
+			macs: pg.macs,
+			rate: pg.rate,
+			devices: pg._devices.map((d) => summarizeDevice(d, deviceRates, pg.count === 1 ? pg.rate : null))
+		}));
 	const wiredPorts = sortedPorts.slice(0, MAX_WIRED_PORTS);
 	const overflowPorts = Math.max(0, sortedPorts.length - wiredPorts.length);
 	const wiredMode = fdbAvailable && wiredPorts.length > 0 ? 'ports' : 'aggregate';
@@ -1132,10 +1181,20 @@ function buildWired(opts) {
 	});
 	const matchedWired = wiredDevices ? (filterByFdb ? attachedWired : wiredDevices) : null;
 	const wiredMacs = matchedWired ? matchedWired.map((d) => normMac(d.macaddr)).filter(Boolean) : null;
+	const unassignedRaw = (wiredMode === 'ports' && matchedWired)
+		? matchedWired.filter((d) => !allPortMacs.has(normMac(d.macaddr)))
+		: [];
+	const portRateByName = new Map(sortedPorts.map((p) => [p.port, p.count === 1 ? p.rate : null]));
+	const wiredDeviceList = matchedWired
+		? matchedWired.map((d) => summarizeDevice(d, deviceRates, d.port ? portRateByName.get(d.port) : null))
+		: [];
 	return {
 		mode: wiredMode,
 		totalCount: matchedWired ? matchedWired.length : null,
 		macs: wiredMacs,
+		devices: wiredDeviceList,
+		unassignedCount: unassignedRaw.length,
+		unassignedDevices: unassignedRaw.map((d) => summarizeDevice(d, deviceRates, null)),
 		rate: wiredRate,
 		ports: wiredMode === 'ports' ? wiredPorts : [],
 		overflowPorts: wiredMode === 'ports' ? overflowPorts : 0,
@@ -1176,6 +1235,7 @@ function build(input) {
 	const stations = Array.isArray(input.stations) ? input.stations : null;
 	const devices = Array.isArray(input.devices) ? input.devices : null;
 	const devRates = input.devRates instanceof Map ? input.devRates : new Map();
+	const deviceRates = input.deviceRates instanceof Map ? input.deviceRates : null;
 	const switches = obj(input.switches);
 	const wlNames = wirelessNamesFrom(wireless);
 	const bhNames = backhaulWirelessNamesFrom(wireless);
@@ -1229,10 +1289,10 @@ function build(input) {
 		online
 	};
 
-	const radios = buildRadios(wireless, stations, devRates);
+	const radios = buildRadios(wireless, stations, devRates, devices, deviceRates, ownMacs);
 	const wired = buildWired({
 		devices, fdb: input.fdb, crowded: input.crowded, fdbAvailable,
-		devs, ifs, wireless, switches, wlNames, ownMacs, allUplinks, skipIfaces, mode, gwMac, gateways, devRates
+		devs, ifs, wireless, switches, wlNames, ownMacs, allUplinks, skipIfaces, mode, gwMac, gateways, devRates, deviceRates
 	});
 	const networks = radios.length ? [] : buildNetworks(ifs, skipIfaces, skipDevs, devRates);
 	const wifiDevices = devices ? devices.filter((d) => d && d.wifi && !ownMacs.has(normMac(d.macaddr))).length : 0;
@@ -1724,19 +1784,35 @@ function structKey(m) {
 		arr(m.radios).map((r) => [r.id, arr(r.ssids).map((s) => s.ifname || s.ssid)]),
 		w.mode,
 		w.mode === 'ports' ? arr(w.ports).map((p) => p.port) : arr(w.activePorts).map((p) => p.port),
+		w.mode === 'ports' && w.unassignedCount > 0 ? 1 : 0,
 		w.overflowPorts || 0,
 		arr(m.networks).map((n) => n.name)
 	]);
+}
+
+function defaultDeviceAvatar(d) {
+	const name = cleanHostname(d && d.hostname);
+	const ch = name ? Array.from(name)[0].toUpperCase() : null;
+	return h('span', { class: 'nt-avatar sm', html: ch ? esc(ch) : icon(d && d.wifi ? 'wifi' : 'laptop') });
 }
 
 function TopologyPanel(opts) {
 	opts = opts || {};
 	this.onFilter = typeof opts.onFilter === 'function' ? opts.onFilter : () => {};
 	this.onNavigate = typeof opts.onNavigate === 'function' ? opts.onNavigate : () => {};
+	this.renderAvatar = typeof opts.renderAvatar === 'function' ? opts.renderAvatar : null;
+	this.identify = typeof opts.identify === 'function' ? opts.identify : null;
 	this.urls = opts.urls || {};
 	this.key = '';
 	this.model = null;
 	this.nodes = null;
+	this.expanded = null;
+	this._expandedSig = '';
+	this._expandedSourceEl = null;
+	this._expandedSourceBranch = null;
+	this._deviceNodes = [];
+	this._deviceRateEls = new Map();
+	this.colDevices = null;
 	this.wireMap = Object.create(null);
 	this.pinItems = [];
 	this.wireRaf = 0;
@@ -1765,7 +1841,10 @@ function TopologyPanel(opts) {
 	]);
 	this.statusEl = h('span', { class: 'nt-pill sm off', text: '…' });
 	this.viewAllBtn = h('button', { type: 'button', class: 'nt-link-btn nt-topo-all-btn', text: t('View devices') });
-	this.viewAllBtn.addEventListener('click', () => this.onFilter(null));
+	this.viewAllBtn.addEventListener('click', () => {
+		this.setExpanded(null);
+		this.onFilter(null);
+	});
 
 	this.svg = svgEl('svg', { class: 'nt-topo-wires', 'aria-hidden': 'true', focusable: 'false' });
 	this.wireLayer = svgEl('g', { class: 'nt-topo-wire-layer' });
@@ -1776,14 +1855,23 @@ function TopologyPanel(opts) {
 	this.ctx = typeof this.canvas.getContext === 'function' ? this.canvas.getContext('2d') : null;
 	this.grid = h('div', { class: 'nt-topo-grid' });
 	this.stage = h('div', { class: 'nt-topo-stage' }, [this.svg, this.canvas, this.grid]);
+	this.scrollWrap = h('div', { class: 'nt-topo-scroll' }, [this.stage]);
 
 	this.el = h('section', { class: 'cbi-section nt-section nt-topology-section', 'data-panel-key': 'topology' }, [
 		h('div', { class: 'nt-section-head' }, [
 			h('h3', null, [t('Network Topology'), this.countEl]),
 			h('div', { class: 'nt-topo-head-aside' }, [this.legendEl, this.statusEl, this.viewAllBtn])
 		]),
-		h('div', { class: 'cbi-section-node nt-card nt-topology' }, [this.stage])
+		h('div', { class: 'cbi-section-node nt-card nt-topology' }, [this.scrollWrap])
 	]);
+
+	this._onKeyDown = (ev) => {
+		if (ev && ev.key === 'Escape' && this.expanded) {
+			this.setExpanded(null);
+			this.onFilter(null);
+		}
+	};
+	this.el.addEventListener('keydown', this._onKeyDown);
 
 	this._onVis = () => {
 		if (this._destroyed) return;
@@ -1874,7 +1962,12 @@ TopologyPanel.prototype.buildSkeleton = function (m) {
 		return;
 	}
 
-	const n = { extra: [], radios: [], wiredPorts: [], activePortPills: [], networks: [] };
+	const n = { extra: [], radios: [], wiredPorts: [], unassignedRow: null, activePortPills: [], networks: [] };
+	this._expandedSig = '';
+	this._expandedSourceEl = null;
+	this._expandedSourceBranch = null;
+	this._deviceNodes = [];
+	this._deviceRateEls.clear();
 
 	// 1. Left column: primary uplink + optional extra WAN lines
 	n.gwKicker = h('span', { class: 'nt-topo-kicker' });
@@ -1964,7 +2057,7 @@ TopologyPanel.prototype.buildSkeleton = function (m) {
 			rate: h('span', { class: 'nt-topo-branch-rate nt-mono' }),
 			ssids: []
 		};
-		rn.head = h('button', { type: 'button', class: 'nt-topo-branch-head' }, [
+		rn.head = h('button', { type: 'button', class: 'nt-topo-branch-head', 'aria-expanded': 'false' }, [
 			h('span', { class: 'nt-topo-branch-title' }, [rn.badge, rn.gen]),
 			rn.rate,
 			rn.meta
@@ -1972,7 +2065,10 @@ TopologyPanel.prototype.buildSkeleton = function (m) {
 		rn.head.addEventListener('click', () => {
 			const cur = this.model && this.model.radios.find((x) => x.id === r.id);
 			if (cur && cur.totalClients > 0)
-				this.onFilter({ type: 'radio', ifnames: cur.ifnames.slice(), label: cur.band || cur.id });
+				this.toggleExpanded(
+					{ key: 'radio:' + cur.id, kind: 'radio', id: cur.id },
+					{ type: 'radio', ifnames: cur.ifnames.slice(), label: cur.band || cur.id }
+				);
 			else
 				this.onNavigate('wireless');
 		});
@@ -1986,7 +2082,7 @@ TopologyPanel.prototype.buildSkeleton = function (m) {
 				warn: h('span', { class: 'nt-topo-warn hidden', role: 'img', 'aria-label': t('Open network'), title: t('Open network'), html: icon('lock') }),
 				count: h('span', { class: 'nt-topo-count-btn' })
 			};
-			sn.el = h('button', { type: 'button', class: 'nt-topo-row' }, [
+			sn.el = h('button', { type: 'button', class: 'nt-topo-row', 'aria-expanded': 'false' }, [
 				h('span', { class: 'nt-topo-row-main' }, [sn.name, sn.warn]),
 				sn.count
 			]);
@@ -1999,7 +2095,10 @@ TopologyPanel.prototype.buildSkeleton = function (m) {
 				);
 				if (curS && curS.ifname && curS.on) {
 					const lbl = (curS.ssid || t('Hidden network')) + (curS.band ? ' · ' + curS.band : '');
-					this.onFilter({ type: 'ssid', ifname: curS.ifname, label: lbl });
+					this.toggleExpanded(
+						{ key: 'ssid:' + curS.ifname, kind: 'ssid', radioId: r.id, ifname: curS.ifname },
+						{ type: 'ssid', ifname: curS.ifname, label: lbl }
+					);
 				}
 				else {
 					this.onNavigate('wireless');
@@ -2017,7 +2116,7 @@ TopologyPanel.prototype.buildSkeleton = function (m) {
 	// Wired branch
 	n.wiredRate = h('span', { class: 'nt-topo-branch-rate nt-mono' });
 	n.wiredCount = h('span', { class: 'nt-topo-count-btn' });
-	n.wiredHead = h('button', { type: 'button', class: 'nt-topo-branch-head nt-topo-wired-head' }, [
+	n.wiredHead = h('button', { type: 'button', class: 'nt-topo-branch-head nt-topo-wired-head', 'aria-expanded': 'false' }, [
 		h('span', { class: 'nt-topo-branch-title' }, [
 			h('span', { class: 'nt-ico nt-topo-ico-sm', style: '--c:' + COLORS.accent, html: icon('ports') }),
 			h('span', { text: t('Wired') })
@@ -2025,30 +2124,64 @@ TopologyPanel.prototype.buildSkeleton = function (m) {
 		n.wiredRate,
 		n.wiredCount
 	]);
-	n.wiredHead.addEventListener('click', () => this.onFilter({ type: 'wired', label: t('Wired') }));
+	n.wiredHead.addEventListener('click', () => {
+		this.toggleExpanded(
+			{ key: 'wired', kind: 'wired' },
+			{ type: 'wired', label: t('Wired') }
+		);
+	});
 
 	const wiredBody = h('div', { class: 'nt-topo-rows' });
 	if (m.wired.mode === 'ports') {
 		m.wired.ports.forEach((p) => {
 			const pn = {
 				port: p.port,
+				swIco: h('span', { class: 'nt-topo-switch-ico hidden', role: 'img', 'aria-label': t('Switch / Bridge'), title: t('Multiple devices sharing this port'), html: icon('switch') }),
 				name: h('span', { class: 'nt-topo-row-name nt-mono' }),
 				speed: h('span', { class: 'nt-topo-speed' }),
 				rate: h('span', { class: 'nt-topo-row-rate nt-mono' }),
 				count: h('span', { class: 'nt-topo-count-btn' })
 			};
-			pn.el = h('button', { type: 'button', class: 'nt-topo-row' }, [
-				h('span', { class: 'nt-topo-row-main' }, [pn.name, pn.speed]),
+			pn.el = h('button', { type: 'button', class: 'nt-topo-row', 'aria-expanded': 'false' }, [
+				h('span', { class: 'nt-topo-row-main' }, [pn.swIco, pn.name, pn.speed]),
 				pn.rate,
 				pn.count
 			]);
-			pn.el.addEventListener('click', () => this.onFilter({ type: 'port', port: p.port, label: p.port }));
+			pn.el.addEventListener('click', () => {
+				this.toggleExpanded(
+					{ key: 'port:' + p.port, kind: 'port', port: p.port },
+					{ type: 'port', port: p.port, label: p.port }
+				);
+			});
 			n.wiredPorts.push(pn);
 			wiredBody.appendChild(pn.el);
 		});
+		if (m.wired.unassignedCount > 0) {
+			const un = {
+				name: h('span', { class: 'nt-topo-row-name', text: t('Unassigned') }),
+				count: h('span', { class: 'nt-topo-count-btn' })
+			};
+			un.el = h('button', { type: 'button', class: 'nt-topo-row nt-topo-row-unassigned', 'aria-expanded': 'false', title: t('Wired devices without a live bridge port entry') }, [
+				h('span', { class: 'nt-topo-row-main' }, [un.name]),
+				un.count
+			]);
+			un.el.addEventListener('click', () => {
+				this.toggleExpanded(
+					{ key: 'unassigned', kind: 'unassigned' },
+					{ type: 'unassigned', label: t('Unassigned') }
+				);
+			});
+			n.unassignedRow = un;
+			wiredBody.appendChild(un.el);
+		}
 		if (m.wired.overflowPorts > 0) {
 			const moreBtn = h('button', { type: 'button', class: 'nt-topo-row nt-topo-row-more', text: t('+%d ports', m.wired.overflowPorts) });
-			moreBtn.addEventListener('click', () => this.onFilter({ type: 'wired', label: t('Wired') }));
+			moreBtn.addEventListener('click', () => {
+				this.toggleExpanded(
+					{ key: 'wired', kind: 'wired' },
+					{ type: 'wired', label: t('Wired') }
+				);
+			});
 			wiredBody.appendChild(moreBtn);
 		}
 	}
@@ -2083,10 +2216,12 @@ TopologyPanel.prototype.buildSkeleton = function (m) {
 	});
 
 	const colDown = h('div', { class: 'nt-topo-col nt-topo-col-down' }, [branches]);
+	this.colDevices = h('div', { class: 'nt-topo-col nt-topo-col-devices hidden' });
 	this.grid.appendChild(colUp);
 	this.grid.appendChild(colLink);
 	this.grid.appendChild(colRouter);
 	this.grid.appendChild(colDown);
+	this.grid.appendChild(this.colDevices);
 	this.nodes = n;
 };
 
@@ -2187,12 +2322,18 @@ TopologyPanel.prototype.updateContent = function (m) {
 	n.wiredPorts.forEach((pn) => {
 		const p = m.wired.ports.find((x) => x.port === pn.port);
 		if (!p) return;
+		const isSw = !!(p.isSwitch || p.count >= 2);
+		pn.swIco.classList.toggle('hidden', !isSw);
+		pn.el.title = isSw ? t('%d devices sharing this port (switch / bridge)', p.count) : '';
 		pn.name.textContent = p.port;
 		pn.speed.textContent = formatSpeed(p.speed);
 		pn.speed.classList.toggle('hidden', !pn.speed.textContent);
 		pn.rate.textContent = p.rate && (p.rate.down + p.rate.up > 0) ? '↓ ' + fmtRate(p.rate.down) : '';
 		pn.count.textContent = countText(p.count) + ' ›';
 	});
+	if (n.unassignedRow) {
+		n.unassignedRow.count.textContent = countText(m.wired.unassignedCount || 0) + ' ›';
+	}
 	n.activePortPills.forEach((ap) => {
 		const p = m.wired.activePorts.find((x) => x.port === ap.port);
 		if (!p) return;
@@ -2206,6 +2347,269 @@ TopologyPanel.prototype.updateContent = function (m) {
 		nn.sub.textContent = net.ip || net.dev || '—';
 		nn.rate.textContent = net.rate && (net.rate.down + net.rate.up > 0) ? '↓ ' + fmtRate(net.rate.down) : '';
 	});
+	this.syncExpandedColumn(false);
+};
+
+TopologyPanel.prototype.toggleExpanded = function (target, filter) {
+	if (this.expanded && target && this.expanded.key === target.key) {
+		this.setExpanded(null);
+		this.onFilter(null);
+		return;
+	}
+	this.expanded = target || null;
+	this.syncExpandedColumn(true);
+	this.onFilter(filter || null);
+};
+
+TopologyPanel.prototype.setExpanded = function (target) {
+	const prevKey = this.expanded ? this.expanded.key : null;
+	const nextKey = target ? target.key : null;
+	this.expanded = target || null;
+	if (prevKey !== nextKey)
+		this.syncExpandedColumn(false);
+};
+
+TopologyPanel.prototype.resolveExpanded = function () {
+	const exp = this.expanded, m = this.model, n = this.nodes;
+	if (!exp || !m || !n) return null;
+	if (exp.kind === 'ssid') {
+		const rn = n.radios.find((x) => x.id === exp.radioId);
+		const r = m.radios.find((x) => x.id === exp.radioId);
+		if (!rn || !r) return null;
+		const sn = rn.ssids.find((x) => x.ifname === exp.ifname);
+		const s = r.ssids.find((x) => x.ifname === exp.ifname);
+		if (!sn || !s || !s.on) return null;
+		const devs = arr(s.devices);
+		return {
+			key: exp.key,
+			sourceEl: sn.el,
+			sourceBranch: rn.el,
+			color: getOwn(BAND_COLOR, r.bandKey) || COLORS.blue,
+			title: s.ssid || t('Hidden network'),
+			badge: r.band || r.id,
+			badgeCls: 'nt-band' + (r.bandKey ? ' nt-band-' + r.bandKey : ''),
+			sub: [t('Wi-Fi AP'), s.encryption, countText(devs.length)].filter(Boolean).join(' · '),
+			showPort: false,
+			devices: devs
+		};
+	}
+	if (exp.kind === 'radio') {
+		const rn = n.radios.find((x) => x.id === exp.id);
+		const r = m.radios.find((x) => x.id === exp.id);
+		if (!rn || !r) return null;
+		const seen = new Set();
+		const devs = [];
+		arr(r.ssids).forEach((s) => {
+			arr(s.devices).forEach((d) => {
+				const k = d.macaddr || d.ipaddr;
+				if (!k || seen.has(k)) return;
+				seen.add(k);
+				devs.push(d);
+			});
+		});
+		return {
+			key: exp.key,
+			sourceEl: rn.head,
+			sourceBranch: rn.el,
+			color: getOwn(BAND_COLOR, r.bandKey) || COLORS.blue,
+			title: r.band || r.id,
+			badge: r.gen || null,
+			badgeCls: 'nt-topo-gen',
+			sub: [t('Wi-Fi AP'), countText(devs.length)].filter(Boolean).join(' · '),
+			showPort: false,
+			devices: devs
+		};
+	}
+	if (exp.kind === 'port') {
+		const pn = n.wiredPorts.find((x) => x.port === exp.port);
+		const p = m.wired.ports.find((x) => x.port === exp.port);
+		if (!pn || !p) return null;
+		const devs = arr(p.devices);
+		const isSw = !!(p.isSwitch || devs.length >= 2);
+		const sp = formatSpeed(p.speed);
+		return {
+			key: exp.key,
+			sourceEl: pn.el,
+			sourceBranch: n.wired,
+			color: COLORS.accent,
+			title: p.port,
+			badge: isSw ? t('Switch / Bridge') : (sp || null),
+			badgeCls: isSw ? 'nt-topo-switch-pill' : 'nt-topo-speed',
+			sub: [isSw && sp ? sp : null, countText(devs.length)].filter(Boolean).join(' · '),
+			showPort: false,
+			devices: devs
+		};
+	}
+	if (exp.kind === 'unassigned') {
+		if (!n.unassignedRow || !(m.wired.unassignedCount > 0)) return null;
+		const devs = arr(m.wired.unassignedDevices);
+		return {
+			key: exp.key,
+			sourceEl: n.unassignedRow.el,
+			sourceBranch: n.wired,
+			color: COLORS.gray,
+			title: t('Unassigned'),
+			badge: null,
+			badgeCls: '',
+			sub: [t('No live port'), countText(devs.length)].filter(Boolean).join(' · '),
+			showPort: false,
+			devices: devs
+		};
+	}
+	if (exp.kind === 'wired') {
+		const devs = arr(m.wired.devices);
+		return {
+			key: exp.key,
+			sourceEl: n.wiredHead,
+			sourceBranch: n.wired,
+			color: COLORS.accent,
+			title: t('Wired'),
+			badge: null,
+			badgeCls: '',
+			sub: countText(devs.length),
+			showPort: true,
+			devices: devs
+		};
+	}
+	return null;
+};
+
+TopologyPanel.prototype.syncExpandedColumn = function (shouldScroll) {
+	if (this._destroyed || !this.colDevices) return;
+	const info = this.resolveExpanded();
+	if (this._expandedSourceEl && (!info || info.sourceEl !== this._expandedSourceEl)) {
+		this._expandedSourceEl.classList.remove('is-expanded');
+		this._expandedSourceEl.setAttribute('aria-expanded', 'false');
+		this._expandedSourceEl = null;
+	}
+	if (!info) {
+		this.expanded = null;
+		this._expandedSig = '';
+		this._expandedSourceBranch = null;
+		this._deviceNodes = [];
+		this._deviceRateEls.clear();
+		this.colDevices.classList.add('hidden');
+		this.colDevices.innerHTML = '';
+		this.stage.classList.remove('is-expanded');
+		this.scheduleWires();
+		return;
+	}
+
+	this._expandedSourceEl = info.sourceEl;
+	this._expandedSourceBranch = info.sourceBranch;
+	info.sourceEl.classList.add('is-expanded');
+	info.sourceEl.setAttribute('aria-expanded', 'true');
+	this.stage.classList.add('is-expanded');
+	this.colDevices.classList.remove('hidden');
+
+	const identified = info.devices.map((d) => ({
+		d,
+		id: this.identify ? (this.identify(d) || { brand: null, type: null, priv: false }) : { brand: null, type: null, priv: false }
+	}));
+	const sig = JSON.stringify([
+		info.key, info.title, info.badge, info.sub, info.showPort,
+		identified.map(({ d, id }) => [
+			d.macaddr, d.hostname, d.ipaddr, d.ip6addr, d.port,
+			d.wifi && d.wifi.signal,
+			id.key, id.brand && id.brand.n, id.type, !!id.priv
+		])
+	]);
+
+	if (sig !== this._expandedSig) {
+		this._expandedSig = sig;
+		this._deviceNodes = [];
+		this._deviceRateEls.clear();
+		this.colDevices.innerHTML = '';
+
+		const closeBtn = h('button', {
+			type: 'button',
+			class: 'nt-topo-devices-close',
+			'aria-label': t('Collapse'),
+			title: t('Collapse'),
+			html: icon('close')
+		});
+		closeBtn.addEventListener('click', () => {
+			this.setExpanded(null);
+			this.onFilter(null);
+		});
+
+		const head = h('div', { class: 'nt-topo-devices-head' }, [
+			h('div', { class: 'nt-topo-devices-head-main' }, [
+				h('div', { class: 'nt-topo-devices-title-row' }, [
+					h('span', { class: 'nt-topo-devices-title', text: info.title }),
+					info.badge ? h('span', { class: info.badgeCls, text: info.badge }) : null
+				]),
+				info.sub ? h('span', { class: 'nt-topo-sub', text: info.sub }) : null
+			]),
+			closeBtn
+		]);
+		this.colDevices.appendChild(head);
+
+		const listWrap = h('div', { class: 'nt-topo-devices-list' });
+		if (!identified.length) {
+			listWrap.appendChild(h('div', { class: 'nt-topo-devices-empty', text: t('No connected devices') }));
+		}
+		else {
+			identified.forEach(({ d, id }) => {
+				const kind = id.brand ? id.brand.n : null;
+				const name = d.hostname || (kind ? t('%s device', kind) : t('Unknown device'));
+				const addr = d.ipaddr || d.ip6addr || (d.macaddr ? d.macaddr.toUpperCase() : '');
+				const avatar = this.renderAvatar ? this.renderAvatar(d, id, true) : defaultDeviceAvatar(d);
+				const metaBits = [];
+				if (info.showPort && d.port) metaBits.push(h('span', { class: 'nt-tag nt-mono', text: d.port }));
+				if (d.wifi && d.wifi.signal != null) metaBits.push(h('span', { class: 'nt-tag', text: d.wifi.signal + ' dBm' }));
+				if (id.priv) metaBits.push(h('span', { class: 'nt-tag', text: t('Private') }));
+				const rateEl = h('span', { class: 'nt-topo-client-rate nt-mono hidden' });
+				const metaEl = h('span', { class: 'nt-topo-client-meta' + (metaBits.length ? '' : ' hidden') }, metaBits.concat(rateEl));
+				if (d.macaddr) this._deviceRateEls.set(d.macaddr, { rateEl, metaEl, hasBits: metaBits.length > 0 });
+
+				const card = h('div', { class: 'nt-topo-node nt-topo-client' }, [
+					avatar,
+					h('span', { class: 'nt-topo-body' }, [
+						h('span', { class: 'nt-topo-title', text: name, title: name }),
+						addr ? h('span', { class: 'nt-topo-sub nt-mono', text: addr }) : null,
+						metaEl
+					])
+				]);
+				card.style.setProperty('--c', info.color);
+				this._deviceNodes.push({
+					key: 'd:' + (d.macaddr || addr),
+					mac: d.macaddr,
+					el: card,
+					color: info.color,
+					rate: d.rate
+				});
+				listWrap.appendChild(card);
+			});
+		}
+		this.colDevices.appendChild(listWrap);
+	}
+	else {
+		const byMac = new Map(info.devices.map((d) => [d.macaddr, d]));
+		this._deviceNodes.forEach((dn) => {
+			const cur = byMac.get(dn.mac);
+			dn.rate = cur ? cur.rate : null;
+		});
+	}
+
+	this._deviceNodes.forEach((dn) => {
+		const entry = this._deviceRateEls.get(dn.mac);
+		if (!entry) return;
+		const active = dn.rate && (dn.rate.down > 0 || dn.rate.up > 0);
+		entry.rateEl.classList.toggle('hidden', !active);
+		entry.metaEl.classList.toggle('hidden', !entry.hasBits && !active);
+		if (active) entry.rateEl.textContent = '↓ ' + fmtRate(dn.rate.down) + ' · ↑ ' + fmtRate(dn.rate.up);
+	});
+
+	this.scheduleWires();
+	if (shouldScroll && this.scrollWrap && typeof this.scrollWrap.scrollTo === 'function' && typeof window.requestAnimationFrame === 'function') {
+		window.requestAnimationFrame(() => {
+			if (this._destroyed || !this.expanded || !this.scrollWrap) return;
+			const targetLeft = Math.max(0, (this.scrollWrap.scrollWidth || 0) - (this.scrollWrap.clientWidth || 0));
+			if (targetLeft > 0)
+				this.scrollWrap.scrollTo({ left: targetLeft, behavior: isReducedMotion() ? 'auto' : 'smooth' });
+		});
+	}
 };
 
 TopologyPanel.prototype.wireList = function () {
@@ -2237,6 +2641,21 @@ TopologyPanel.prototype.wireList = function () {
 		const r = ratePair(net && net.rate);
 		out.push({ key: 'n:' + nn.name, from: n.router, to: nn.el, down: r.down, up: r.up, bps: r.down + r.up, color: COLORS.teal });
 	});
+	if (this._expandedSourceEl && this._deviceNodes.length) {
+		this._deviceNodes.forEach((dn) => {
+			const r = ratePair(dn.rate);
+			out.push({
+				key: dn.key,
+				from: this._expandedSourceEl,
+				fromBranch: this._expandedSourceBranch,
+				to: dn.el,
+				down: r.down,
+				up: r.up,
+				bps: r.down + r.up,
+				color: dn.color || COLORS.accent
+			});
+		});
+	}
 	return out;
 };
 
@@ -2308,9 +2727,14 @@ TopologyPanel.prototype.drawWires = function () {
 			};
 			this.wireLayer.appendChild(g.base);
 		}
+		const fromRect = rectOf(w.from);
+		if (w.fromBranch) {
+			const br = rectOf(w.fromBranch);
+			fromRect.r = br.r;
+		}
 		const geom = w.extraIdx != null
-			? extraLine(rectOf(w.from), rectOf(w.to), w.extraIdx)
-			: curve(rectOf(w.from), rectOf(w.to));
+			? extraLine(fromRect, rectOf(w.to), w.extraIdx)
+			: curve(fromRect, rectOf(w.to));
 		if (g.d !== geom.d) {
 			g.base.setAttribute('d', geom.d);
 			g.d = geom.d;
@@ -2565,6 +2989,7 @@ TopologyPanel.prototype.destroy = function () {
 	if (this._mo) { this._mo.disconnect(); this._mo = null; }
 	if (this._onResize) { window.removeEventListener('resize', this._onResize); this._onResize = null; }
 	if (this._onVis) { document.removeEventListener('visibilitychange', this._onVis); this._onVis = null; }
+	if (this._onKeyDown && this.el) { this.el.removeEventListener('keydown', this._onKeyDown); this._onKeyDown = null; }
 	if (this._rmMq && this._onMotion) {
 		if (typeof this._rmMq.removeEventListener === 'function')
 			this._rmMq.removeEventListener('change', this._onMotion);
