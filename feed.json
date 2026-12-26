@@ -189,7 +189,7 @@
       "version": "0.24.3",
       "binary": {
         "path": "usr/bin/pangolin",
-        "revision": 5,
+        "revision": 6,
         "description": "Pangolin CLI and site connector",
         "depends": "ca-bundle"
       },
