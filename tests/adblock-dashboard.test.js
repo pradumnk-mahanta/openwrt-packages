@@ -7,7 +7,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const ROOT = path.resolve(__dirname, '..');
-const PKG = path.join(ROOT, 'packages', 'luci-app-adblock-dashboard');
+const PKG = path.join(ROOT, 'packages', 'luci-app-adblock-fast-dashboard');
 const RES = path.join(PKG, 'www', 'luci-static', 'resources');
 
 function createMockDom() {
@@ -235,11 +235,11 @@ function loadLuciModule(filePath, env, extra = {}) {
 }
 
 test('package layout, LF line endings, metadata, ACL isolation, and security contracts', () => {
-	const menuPath = path.join(PKG, 'usr', 'share', 'luci', 'menu.d', 'luci-app-adblock-dashboard.json');
-	const aclPath = path.join(PKG, 'usr', 'share', 'rpcd', 'acl.d', 'luci-app-adblock-dashboard.json');
+	const menuPath = path.join(PKG, 'usr', 'share', 'luci', 'menu.d', 'luci-app-adblock-fast-dashboard.json');
+	const aclPath = path.join(PKG, 'usr', 'share', 'rpcd', 'acl.d', 'luci-app-adblock-fast-dashboard.json');
 	const ucodePath = path.join(PKG, 'usr', 'share', 'rpcd', 'ucode', 'luci.adblock_dashboard');
-	const keepPath = path.join(PKG, 'lib', 'upgrade', 'keep.d', 'luci-app-adblock-dashboard');
-	const postInstallPath = path.join(ROOT, 'packages', 'luci-app-adblock-dashboard.post-install');
+	const keepPath = path.join(PKG, 'lib', 'upgrade', 'keep.d', 'luci-app-adblock-fast-dashboard');
+	const postInstallPath = path.join(ROOT, 'packages', 'luci-app-adblock-fast-dashboard.post-install');
 	const modelPath = path.join(RES, 'adblock-dashboard', 'model.js');
 	const dashPath = path.join(RES, 'adblock-dashboard', 'dashboard.js');
 	const cssPath = path.join(RES, 'adblock-dashboard', 'dashboard.css');
@@ -254,11 +254,13 @@ test('package layout, LF line endings, metadata, ACL isolation, and security con
 	const menu = JSON.parse(fs.readFileSync(menuPath, 'utf8'));
 	assert.ok(menu['admin/services/adblock-dashboard'], 'registers admin/services/adblock-dashboard under Services');
 	assert.equal(menu['admin/services/adblock-dashboard'].title, 'Adblock Fast Dashboard');
+	assert.equal(menu['admin/services/adblock-dashboard'].order, undefined, 'omits order so it sorts immediately below AdBlock Fast');
 	assert.deepEqual(menu['admin/services/adblock-dashboard'].action, { type: 'view', path: 'services/adblock-dashboard' });
+	assert.deepEqual(menu['admin/services/adblock-dashboard'].depends, { acl: ['luci-app-adblock-fast-dashboard'] });
 	assert.equal(menu['admin/services/adblock-fast'], undefined, 'does not overwrite luci-app-adblock-fast');
 
 	const acl = JSON.parse(fs.readFileSync(aclPath, 'utf8'));
-	const entry = acl['luci-app-adblock-dashboard'];
+	const entry = acl['luci-app-adblock-fast-dashboard'];
 	assert.ok(entry && entry.read && entry.write);
 	assert.deepEqual(entry.read.ubus['luci.adblock_dashboard'], ['status', 'stats', 'query', 'tags']);
 	assert.deepEqual(entry.read.uci, ['adblock-fast', 'dhcp', 'system', 'adblock-dashboard']);
@@ -274,6 +276,9 @@ test('package layout, LF line endings, metadata, ACL isolation, and security con
 	assert.match(ucode, /popen\(bin \+ ' -e dnsmasq', 'r'\)/, 'strictly reads in-memory logread with fixed args');
 	assert.equal(/system\s*\(|logfacility|\/var\/log/.test(ucode), false, 'must remain strictly in-memory with no shell execution');
 	assert.equal(/\\x00/.test(ucode), false, 'avoids NUL byte in POSIX regex literals');
+	assert.equal(/\(\?:/.test(ucode), false, 'avoids non-capturing groups (?:...) unsupported by musl POSIX ERE');
+	assert.match(ucode, /let pid = ml\[6\];[\s\S]*let msg = trim\(ml\[7\]\);/, 'RE_LOG_STD capture indices match POSIX groups');
+	assert.match(ucode, /let rest = me\[5\];/, 'RE_EXTRA capture index matches POSIX groups');
 	assert.match(ucode, /return\s*\{\s*'luci\.adblock_dashboard'\s*:\s*methods\s*\}/);
 	assert.match(ucode, /TAG_CONFIG\s*=\s*'adblock-dashboard'/);
 	assert.equal(/allowlist_add|allowlist_remove/.test(ucode), false, 'adblock-fast allow list remains strictly read-only');
@@ -283,8 +288,8 @@ test('package layout, LF line endings, metadata, ACL isolation, and security con
 	const feed = JSON.parse(fs.readFileSync(path.join(ROOT, 'feed.json'), 'utf8'));
 	assert.equal(feed.openwrt_series, '25.12', 'feed pins openwrt_series for upstream series-tagged assets');
 	assert.equal(feed.openwrt, undefined, 'arch-only feed omits per-release openwrt field');
-	const pkg = feed.packages.find((p) => p.name === 'luci-app-adblock-dashboard');
-	assert.ok(pkg, 'feed.json contains luci-app-adblock-dashboard');
+	const pkg = feed.packages.find((p) => p.name === 'luci-app-adblock-fast-dashboard');
+	assert.ok(pkg, 'feed.json contains luci-app-adblock-fast-dashboard');
 	assert.equal(pkg.local.arch, 'noarch');
 	assert.equal(pkg.local.revision, 1);
 	for (const dep of ['luci-base', 'rpcd-mod-ucode', 'ucode-mod-fs', 'ucode-mod-uci']) {
@@ -298,7 +303,7 @@ test('package layout, LF line endings, metadata, ACL isolation, and security con
 	assert.match(fs.readFileSync(path.join(ROOT, '.github', 'workflows', 'update-feed.yml'), 'utf8'), /"feed\/\$arch\/"/);
 
 	const readme = fs.readFileSync(path.join(ROOT, 'README.md'), 'utf8');
-	assert.match(readme, /`luci-app-adblock-dashboard`/);
+	assert.match(readme, /`luci-app-adblock-fast-dashboard`/);
 
 	const css = fs.readFileSync(cssPath, 'utf8');
 	assert.match(css, /\.abfd-root\s*\{[\s\S]*--background-color-high[\s\S]*--success-color-high[\s\S]*--error-color-high/);

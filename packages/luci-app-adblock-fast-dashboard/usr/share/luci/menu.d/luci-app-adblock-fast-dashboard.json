@@ -1,13 +1,12 @@
 {
 	"admin/services/adblock-dashboard": {
 		"title": "Adblock Fast Dashboard",
-		"order": 55,
 		"action": {
 			"type": "view",
 			"path": "services/adblock-dashboard"
 		},
 		"depends": {
-			"acl": [ "luci-app-adblock-dashboard" ]
+			"acl": [ "luci-app-adblock-fast-dashboard" ]
 		}
 	}
 }

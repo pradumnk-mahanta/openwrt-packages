@@ -119,7 +119,10 @@ function fetchQuery(params) {
 		p.tag || '',
 		p.domain || '',
 		p.allowlist || 'all'
-	)).catch(() => null);
+	)).then(
+		(res) => ({ data: res, error: null }),
+		(err) => ({ data: null, error: (err && (err.message || String(err))) || 'RPC call failed' })
+	);
 }
 
 function fetchInitial() {
@@ -127,8 +130,9 @@ function fetchInitial() {
 		warmCss(),
 		fetchQuery({ page: 1, status: 'all', allowlist: 'all' }),
 		Promise.resolve().then(() => callTags()).catch(() => ({ devices: [] }))
-	]).then(([, queryData, tagData]) => ({
-		queryData: queryData || null,
+	]).then(([, queryRes, tagData]) => ({
+		queryData: queryRes ? queryRes.data : null,
+		queryError: queryRes ? queryRes.error : null,
 		tagData: tagData || { devices: [] }
 	}));
 }
@@ -154,7 +158,7 @@ function createController(initial, opts) {
 		loading: false,
 		data: (initial && initial.queryData) || null,
 		savedTags: (initial && initial.tagData && Array.isArray(initial.tagData.devices)) ? initial.tagData.devices : [],
-		error: null,
+		error: (initial && initial.queryError) || null,
 		destroyed: false,
 		wasConnected: false,
 		reqSeq: 0,
@@ -1063,13 +1067,13 @@ function createController(initial, opts) {
 		return fetchQuery(state.filters).then((res) => {
 			if (state.destroyed || seq !== state.reqSeq) return;
 			state.loading = false;
-			if (res) {
-				state.data = res;
+			if (res && res.data) {
+				state.data = res.data;
 				state.error = null;
-				if (res.meta && res.meta.page) state.filters.page = res.meta.page;
+				if (res.data.meta && res.data.meta.page) state.filters.page = res.data.meta.page;
 			}
 			else {
-				state.error = 'Request returned no data.';
+				state.error = (res && res.error) || 'Request returned no data.';
 			}
 			renderAll();
 		});

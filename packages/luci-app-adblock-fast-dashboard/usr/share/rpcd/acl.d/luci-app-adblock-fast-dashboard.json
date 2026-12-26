@@ -1,5 +1,5 @@
 {
-	"luci-app-adblock-dashboard": {
+	"luci-app-adblock-fast-dashboard": {
 		"description": "Adblock Fast Dashboard: read-only in-memory DNS stats and logs with isolated custom device tags",
 		"read": {
 			"ubus": {

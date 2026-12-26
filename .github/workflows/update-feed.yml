@@ -39,7 +39,7 @@ jobs:
           # Keep older versions of active packages for cached indexes.
           cp -a "$RUNNER_TEMP/site/." feed/
           while IFS= read -r arch; do
-            rm -f -- "feed/$arch/"{openwrt-packages-pm,luci-theme-glass,luci-theme-argon,luci-theme-material3}-[0-9]*.apk
+            rm -f -- "feed/$arch/"{openwrt-packages-pm,luci-theme-glass,luci-theme-argon,luci-theme-material3,luci-app-adblock-dashboard}-[0-9]*.apk
           done < <(jq -er '.architectures[]' feed.json)
           git add -- feed/
           if git diff --cached --quiet; then
