@@ -362,15 +362,19 @@ test('package layout, line endings, metadata, and security contracts', () => {
 	const menuPath = path.join(PKG, 'usr', 'share', 'luci', 'menu.d', 'luci-app-network-topology.json');
 	const aclPath = path.join(PKG, 'usr', 'share', 'rpcd', 'acl.d', 'luci-app-network-topology.json');
 	const ucodePath = path.join(PKG, 'usr', 'share', 'rpcd', 'ucode', 'luci.network_topology');
+	const keepPath = path.join(PKG, 'lib', 'upgrade', 'keep.d', 'luci-app-network-topology');
 	const postInstallPath = path.join(ROOT, 'packages', 'luci-app-network-topology.post-install');
 	const cssPath = path.join(RES, 'network-topology', 'topology.css');
 	const dashCtrlPath = path.join(RES, 'network-topology', 'dashboard.js');
 	const widgetPath = path.join(RES, 'view', 'dashboard', 'include', '25_topology.js');
 
-	for (const f of [menuPath, aclPath, ucodePath, postInstallPath, cssPath, dashCtrlPath, widgetPath]) {
+	for (const f of [menuPath, aclPath, ucodePath, keepPath, postInstallPath, cssPath, dashCtrlPath, widgetPath]) {
 		const buf = fs.readFileSync(f);
 		assert.equal(buf.includes(13), false, `${path.basename(f)} must use LF line endings`);
 	}
+
+	assert.equal(fs.readFileSync(keepPath, 'utf8').trim(), '/etc/config/network-topology', 'preserves config across sysupgrade');
+	assert.equal(fs.existsSync(path.join(PKG, 'etc', 'config', 'network-topology')), false, 'must not ship static config file that overwrites user data');
 
 	const menu = JSON.parse(fs.readFileSync(menuPath, 'utf8'));
 	assert.ok(menu['admin/status/network-topology'], 'registers admin/status/network-topology under Status');
@@ -381,9 +385,13 @@ test('package layout, line endings, metadata, and security contracts', () => {
 
 	const acl = JSON.parse(fs.readFileSync(aclPath, 'utf8'));
 	const entry = acl['luci-app-network-topology'];
-	assert.ok(entry && entry.read, 'defines read ACL');
-	assert.equal(entry.write, undefined, 'strictly read-only ACL (no write block)');
-	assert.deepEqual(entry.read.ubus['luci.network_topology'], ['wired', 'routes']);
+	assert.ok(entry && entry.read && entry.write, 'defines read and isolated write ACLs');
+	assert.equal(entry.write.uci, undefined, 'no global UCI write ACL');
+	assert.equal(entry.write.file, undefined, 'no global file write ACL');
+	assert.deepEqual(entry.read.ubus['luci.network_topology'], ['wired', 'routes', 'config']);
+	assert.deepEqual(entry.write.ubus, {
+		'luci.network_topology': ['set_settings', 'set_node', 'delete_node', 'set_port', 'delete_port']
+	});
 	assert.deepEqual(entry.read.ubus.file, ['list']);
 	assert.deepEqual(entry.read.uci, ['nlbwmon']);
 	assert.deepEqual(entry.read.file['/www/luci-static/resources/view/dashboard/lib'], ['list']);
@@ -400,8 +408,12 @@ test('package layout, line endings, metadata, and security contracts', () => {
 	assert.match(ucode, /MAX_PER_PORT\s*=\s*128/);
 	assert.match(ucode, /PROBE4\s*=\s*'198\.51\.100\.1'/);
 	assert.match(ucode, /PROBE6\s*=\s*'2001:db8::1'/);
+	assert.match(ucode, /TOPO_CONFIG\s*=\s*'network-topology'/);
+	assert.match(ucode, /TOPO_CONFIG_PATH\s*=\s*'\/etc\/config\/network-topology'/);
 	assert.match(ucode, /return\s*\{\s*'luci\.network_topology'\s*:\s*methods\s*\}/);
-	assert.equal(/writefile|system\s*\(|popen|commit\s*\(/.test(ucode), false, 'backend must remain strictly read-only');
+	assert.equal(/system\s*\(|popen/.test(ucode), false, 'backend must not spawn shell commands');
+	assert.equal(/commit\s*\(\s*NETWORK\s*\)/.test(ucode), false, 'backend must never commit /etc/config/network');
+	assert.equal(/writefile\s*\(\s*(?!TOPO_CONFIG_PATH)/.test(ucode), false, 'backend may only write TOPO_CONFIG_PATH');
 
 	const postInstall = fs.readFileSync(postInstallPath, 'utf8');
 	assert.match(postInstall, /^#!\/bin\/sh\n/);
@@ -1073,3 +1085,290 @@ test('TopologyPanel inherits theme palette variables and background luminance ac
 	assert.deepEqual([...pal.upRgb], [0, 172, 89]);
 	panel.destroy();
 });
+
+test('topologyModel supports dedicated-port APs, single-AP fallback with pinned exceptions, and switch/AP hierarchy', () => {
+	const env = createMockDom();
+	const topo = loadLuciModule(path.join(RES, 'network-topology', 'topology.js'), env);
+
+	const ifs = [
+		{ interface: 'wan', up: true, proto: 'dhcp', device: 'eth0', l3_device: 'eth0', 'ipv4-address': [{ address: '203.0.113.10', mask: 24 }], 'ipv6-address': [], 'dns-server': [], route: [{ target: '0.0.0.0', mask: 0, nexthop: '203.0.113.1', metric: 0 }] },
+		{ interface: 'lan', up: true, proto: 'static', device: 'br-lan', l3_device: 'br-lan', 'ipv4-address': [{ address: '192.168.1.1', mask: 24 }], 'ipv6-address': [], 'dns-server': [], route: [] },
+		{ interface: 'mgmt', up: true, proto: 'static', device: 'eth2', l3_device: 'eth2', 'ipv4-address': [{ address: '192.168.2.1', mask: 24 }], 'ipv6-address': [], 'dns-server': [], route: [] }
+	];
+	const devs = {
+		eth0: { devtype: 'ethernet', carrier: true, speed: '1000F' },
+		'br-lan': { type: 'bridge', bridge: true, 'bridge-members': ['lan1', 'lan2', 'lan3', 'wlan0'] },
+		lan1: { devtype: 'dsa', carrier: true, speed: '2500F' },
+		lan2: { devtype: 'dsa', carrier: true, speed: '1000F' },
+		lan3: { devtype: 'dsa', carrier: true, speed: '1000F' },
+		wlan0: { devtype: 'wlan', wireless: true, carrier: true }
+	};
+	const wireless = {
+		radio0: {
+			up: true,
+			config: { band: '2g', channel: '6', htmode: 'HT20' },
+			interfaces: [{ ifname: 'wlan0', config: { mode: 'ap', ssid: 'Router-WiFi', encryption: 'psk2' }, iwinfo: { ifname: 'wlan0', mode: 'Master', ssid: 'Router-WiFi', channel: 6 } }]
+		}
+	};
+	const stations = [{ ifname: 'wlan0', mac: 'aa:00:00:00:00:10', signal: -50 }];
+	const devices = [
+		{ macaddr: 'aa:00:00:00:00:10', hostname: 'RouterPhone', ipaddr: '192.168.1.10', wifi: { band: '2.4 GHz', signal: -50 }, wifiIfname: 'wlan0', active: true },
+		{ macaddr: 'aa:00:00:00:00:01', hostname: 'EAP650', ipaddr: '192.168.1.2', port: 'lan1', active: true },
+		{ macaddr: 'aa:00:00:00:00:02', hostname: 'PhoneBehindAP', ipaddr: '192.168.1.20', port: 'lan1', active: true },
+		{ macaddr: 'aa:00:00:00:00:03', hostname: 'OfficeNAS', ipaddr: '192.168.1.30', port: 'lan1', active: true },
+		{ macaddr: 'aa:00:00:00:00:04', hostname: 'DirectPC', ipaddr: '192.168.1.40', port: 'lan2', active: true },
+		{ macaddr: 'aa:00:00:00:00:05', hostname: 'LeaseOnlyTablet', ipaddr: '192.168.1.50', lease: true }
+	];
+	const fdb = [
+		{ mac: 'aa:00:00:00:00:01', port: 'lan1', bridge: 'br-lan', seen: 1 },
+		{ mac: 'aa:00:00:00:00:02', port: 'lan1', bridge: 'br-lan', seen: 1 },
+		{ mac: 'aa:00:00:00:00:03', port: 'lan1', bridge: 'br-lan', seen: 1 },
+		{ mac: 'aa:00:00:00:00:04', port: 'lan2', bridge: 'br-lan', seen: 1 }
+	];
+
+	// 1. Dedicated-port AP groups lan1 clients under Living Room AP while router Wi-Fi and lan2 stay separate
+	const mDedicated = topo.topologyModel.build({
+		board: { hostname: 'Core' },
+		ifs, devs, wireless, stations, devices, fdb,
+		config: {
+			settings: { single_ap_fallback: false, show_offline: true },
+			nodes: [{ mac: 'aa:00:00:00:00:01', role: 'ap', label: 'Living Room AP', parent: '' }],
+			ports: []
+		}
+	});
+	assert.equal(mDedicated.infra.length, 1);
+	assert.equal(mDedicated.infra[0].label, 'Living Room AP');
+	assert.deepEqual([...mDedicated.infra[0].allDevices.map((d) => d.hostname)].sort(), ['OfficeNAS', 'PhoneBehindAP']);
+	assert.equal(mDedicated.infra[0].allDevices[0].assignSource, 'inferred-port');
+	assert.equal(mDedicated.radios[0].ssids[0].devices.length, 1, 'router Wi-Fi client remains on router radio');
+	assert.equal(mDedicated.wired.ports.length, 1);
+	assert.equal(mDedicated.wired.ports[0].port, 'lan2');
+	assert.equal(mDedicated.wired.unassignedCount, 1);
+	assert.equal(mDedicated.totalDevices, 5, 'counts all non-infra client devices without double counting');
+
+	// 2. Unmanaged switch on lan1 + sole AP attached to switch + single_ap_fallback + pinned NAS exception
+	const mFallback = topo.topologyModel.build({
+		board: { hostname: 'Core' },
+		ifs, devs, wireless, stations, devices, fdb,
+		config: {
+			settings: { single_ap_fallback: true, show_offline: true },
+			nodes: [
+				{ mac: 'aa:00:00:00:00:01', role: 'ap', label: 'Main AP', parent: 'port:lan1' },
+				{ mac: 'aa:00:00:00:00:03', role: 'client', label: 'NAS', parent: 'port:lan1' }
+			],
+			ports: [{ port: 'lan1', role: 'switch', label: 'Core Switch' }]
+		}
+	});
+	assert.equal(mFallback.infra.length, 1);
+	const coreSw = mFallback.infra[0];
+	assert.equal(coreSw.label, 'Core Switch');
+	assert.equal(coreSw.children.length, 1);
+	assert.equal(coreSw.children[0].label, 'Main AP');
+	assert.deepEqual([...coreSw.directDevices.map((d) => d.hostname)], ['OfficeNAS'], 'pinned client stays on switch');
+	assert.equal(coreSw.directDevices[0].assignSource, 'manual');
+	assert.deepEqual([...coreSw.children[0].allDevices.map((d) => d.hostname)].sort(), ['LeaseOnlyTablet', 'PhoneBehindAP'], 'sole AP absorbs shared-port and unassigned devices');
+	assert.equal(coreSw.children[0].allDevices.every((d) => d.assignSource === 'inferred-single-ap'), true);
+	assert.equal(mFallback.wired.ports.length, 1);
+	assert.equal(mFallback.wired.ports[0].port, 'lan2', 'wired PC on separate port lan2 stays on lan2');
+	assert.equal(mFallback.wired.unassignedCount, 0);
+
+	// 3. Offline node visibility and cycle guard
+	const mOfflineHidden = topo.topologyModel.build({
+		board: { hostname: 'Core' },
+		ifs, devs, wireless, stations, devices, fdb,
+		config: {
+			settings: { single_ap_fallback: false, show_offline: false },
+			nodes: [
+				{ mac: 'bb:00:00:00:00:01', role: 'switch', label: 'Offline Sw', parent: 'bb:00:00:00:00:02' },
+				{ mac: 'bb:00:00:00:00:02', role: 'ap', label: 'Offline AP', parent: 'bb:00:00:00:00:01' }
+			],
+			ports: []
+		}
+	});
+	assert.equal(mOfflineHidden.infra.length, 0, 'hides empty offline nodes when show_offline is false and survives cycles');
+
+	const mOfflineShown = topo.topologyModel.build({
+		board: { hostname: 'Core' },
+		ifs, devs, wireless, stations, devices, fdb,
+		config: {
+			settings: { single_ap_fallback: false, show_offline: true },
+			nodes: [
+				{ mac: 'bb:00:00:00:00:01', role: 'switch', label: 'Offline Sw', parent: 'bb:00:00:00:00:02' },
+				{ mac: 'bb:00:00:00:00:02', role: 'ap', label: 'Offline AP', parent: 'bb:00:00:00:00:01' }
+			],
+			ports: []
+		}
+	});
+	assert.ok(mOfflineShown.infra.length >= 1, 'shows offline configured nodes without looping on cycles');
+
+	// Verify TopologyPanel renders infra cards, expands child AP, and shows Wired hidden when claimed
+	const panel = new topo.TopologyPanel();
+	panel.render(mFallback);
+	assert.equal(panel.nodes.infra.length, 1);
+	const swNode = panel.nodes.infra[0];
+	assert.equal(swNode.title.textContent, 'Core Switch');
+	const apChildRec = panel.nodes.infraRows.get('node:aa:00:00:00:00:01');
+	assert.ok(apChildRec);
+	apChildRec.el.click();
+	assert.equal(panel.stage.classList.contains('is-expanded'), true);
+	assert.equal(panel.colDevices.querySelectorAll('.nt-topo-client').length, 2);
+	assert.ok(panel.colDevices.textContent.includes('Sole AP'));
+	panel.destroy();
+});
+
+test('Configuration tab edits saved topology via RPC, updates visual tab immediately, and stays hidden in embedded widget', async () => {
+	const store = {
+		settings: { single_ap_fallback: false, show_offline: true },
+		nodes: [],
+		ports: []
+	};
+	const env = createMockDom();
+	const brands = loadLuciModule(path.join(RES, 'network-topology', 'brands.js'), env);
+	const topo = loadLuciModule(path.join(RES, 'network-topology', 'topology.js'), env);
+	const clone = () => JSON.parse(JSON.stringify(store));
+	const writeCalls = [];
+
+	const rpcResponses = {
+		'system.board': { hostname: 'HomeGW', model: 'TestBoard' },
+		'system.info': { uptime: 4200 },
+		'network.interface.dump': {
+			interface: [
+				{ interface: 'wan', up: true, proto: 'dhcp', device: 'eth0', l3_device: 'eth0', 'ipv4-address': [{ address: '203.0.113.5', mask: 24 }], 'ipv6-address': [], 'dns-server': [], route: [{ target: '0.0.0.0', mask: 0, nexthop: '203.0.113.1', metric: 0 }] },
+				{ interface: 'lan', up: true, proto: 'static', device: 'br-lan', l3_device: 'br-lan', 'ipv4-address': [{ address: '192.168.1.1', mask: 24 }], 'ipv6-address': [], 'dns-server': [], route: [] }
+			]
+		},
+		'network.device.status': {
+			eth0: { devtype: 'ethernet', carrier: true, speed: '1000F' },
+			'br-lan': { type: 'bridge', bridge: true, 'bridge-members': ['lan1', 'lan2'] },
+			lan1: { devtype: 'dsa', carrier: true, speed: '1000F' },
+			lan2: { devtype: 'dsa', carrier: true, speed: '1000F' }
+		},
+		'luci-rpc.getWirelessDevices': {},
+		'luci-rpc.getDHCPLeases': {
+			dhcp_leases: [
+				{ macaddr: 'aa:bb:cc:11:22:01', ipaddr: '192.168.1.2', hostname: 'EAP650-Living', expires: 3600 },
+				{ macaddr: 'aa:bb:cc:11:22:02', ipaddr: '192.168.1.20', hostname: 'Phone-WiFi', expires: 3600 }
+			]
+		},
+		'luci-rpc.getHostHints': {},
+		'luci.network_topology.wired': {
+			hosts: [
+				{ mac: 'aa:bb:cc:11:22:01', port: 'lan1', bridge: 'br-lan', seen: 1 },
+				{ mac: 'aa:bb:cc:11:22:02', port: 'lan1', bridge: 'br-lan', seen: 1 }
+			],
+			crowded: false
+		},
+		'luci.network_topology.routes': { routes: [{ family: 4, dev: 'eth0', metric: 0 }] },
+		'luci.network_topology.config': () => clone(),
+		'luci.network_topology.set_settings': (singleAp, showOff) => {
+			writeCalls.push(['set_settings', singleAp, showOff]);
+			store.settings = { single_ap_fallback: !!singleAp, show_offline: !!showOff };
+			return { ok: true, config: clone() };
+		},
+		'luci.network_topology.set_node': (mac, role, label, parent) => {
+			writeCalls.push(['set_node', mac, role, label, parent]);
+			store.nodes = store.nodes.filter((n) => n.mac !== mac);
+			store.nodes.push({ mac: String(mac).toLowerCase(), role, label: label || '', parent: parent || '' });
+			return { ok: true, config: clone() };
+		},
+		'luci.network_topology.delete_node': (mac) => {
+			writeCalls.push(['delete_node', mac]);
+			store.nodes = store.nodes.filter((n) => n.mac !== mac);
+			return { ok: true, config: clone() };
+		},
+		'luci.network_topology.set_port': (port, role, label) => {
+			writeCalls.push(['set_port', port, role, label]);
+			store.ports = store.ports.filter((p) => p.port !== port);
+			store.ports.push({ port, role, label: label || '' });
+			return { ok: true, config: clone() };
+		},
+		'luci.network_topology.delete_port': (port) => {
+			writeCalls.push(['delete_port', port]);
+			store.ports = store.ports.filter((p) => p.port !== port);
+			return { ok: true, config: clone() };
+		}
+	};
+
+	const requires = {
+		rpc: {
+			declare: (rpcOpts) => (...args) => {
+				const key = `${rpcOpts.object}.${rpcOpts.method}`;
+				const val = rpcResponses[key];
+				const res = typeof val === 'function' ? val(...args) : val;
+				if (rpcOpts.expect && typeof rpcOpts.expect === 'object' && !('' in rpcOpts.expect)) {
+					const ek = Object.keys(rpcOpts.expect);
+					if (ek.length === 1 && res && typeof res === 'object')
+						return Promise.resolve(res[ek[0]] !== undefined ? res[ek[0]] : rpcOpts.expect[ek[0]]);
+				}
+				return Promise.resolve(res);
+			}
+		},
+		fs: {
+			read: () => Promise.resolve(''),
+			list: () => Promise.resolve([{ name: 'widgets.js', type: 'file' }]),
+			exec_direct: () => Promise.resolve(null)
+		},
+		poll: { add() {}, remove() {} },
+		'network-topology.topology': topo,
+		'network-topology.brands': brands
+	};
+	const dash = loadLuciModule(path.join(RES, 'network-topology', 'dashboard.js'), env, { requires });
+	const fullRequires = Object.assign({ 'network-topology.dashboard': dash, view: { extend: (o) => o } }, requires);
+	const viewSpec = loadLuciModule(path.join(RES, 'view', 'status', 'network-topology.js'), env, { requires: fullRequires });
+	const loaded = await viewSpec.load();
+	const root = viewSpec.render(loaded);
+	env.maincontent.appendChild(root);
+
+	const tabBtns = root.querySelectorAll('.nt-view-tab-btn');
+	assert.equal(tabBtns.length, 2, 'standalone view renders Topology and Configuration tabs');
+	tabBtns[1].click();
+	assert.equal(root.querySelector('.nt-view-topology').classList.contains('hidden'), true);
+	assert.equal(root.querySelector('.nt-view-config').classList.contains('hidden'), false);
+
+	// Toggle single-AP fallback checkbox
+	const chks = root.querySelectorAll('.nt-cfg-checkbox');
+	assert.equal(chks.length, 2);
+	chks[0].checked = true;
+	chks[0].dispatchEvent({ type: 'change', target: chks[0] });
+	await new Promise((r) => setImmediate(r));
+	assert.deepEqual(writeCalls[0], ['set_settings', true, true]);
+
+	// Open Add AP form and add EAP650-Living
+	const addApBtn = root.querySelectorAll('.nt-cfg-btn-sm').find((b) => b.innerHTML.includes('Add AP'));
+	assert.ok(addApBtn);
+	addApBtn.click();
+	const addForm = root.querySelector('.nt-cfg-add-form');
+	assert.ok(addForm);
+	const labelInput = addForm.querySelectorAll('.nt-cfg-input').find((el) => el.getAttribute('placeholder') === 'e.g. Living Room AP');
+	labelInput.value = 'Living Room AP';
+	const submitBtn = addForm.querySelector('.cbi-button-apply');
+	submitBtn.click();
+	await new Promise((r) => setImmediate(r));
+	assert.deepEqual(writeCalls[1], ['set_node', 'aa:bb:cc:11:22:01', 'ap', 'Living Room AP', '']);
+
+	// Switch back to Topology tab and verify AP node rendered with Phone-WiFi grouped under it
+	tabBtns[0].click();
+	assert.equal(root.querySelector('.nt-view-topology').classList.contains('hidden'), false);
+	const infraHead = root.querySelector('.nt-topo-infra-head');
+	assert.ok(infraHead && infraHead.textContent.includes('Living Room AP'));
+	assert.ok(root.textContent.includes('→ Living Room AP'), 'Discovered Devices tags device routed through AP');
+
+	// Verify inline quick-edit on a device row works cleanly
+	const editBtns = root.querySelectorAll('.nt-row-edit-btn');
+	assert.equal(editBtns.length, 2);
+	editBtns[1].click();
+	const rowEditor = root.querySelector('.nt-row-editor');
+	assert.ok(rowEditor, 'clicking edit button opens inline device editor');
+	rowEditor.querySelector('.cbi-button').click(); // Cancel
+
+	// Verify embedded dashboard widget hides Configuration tab & edit buttons while rendering saved AP
+	const embedEnv = createMockDom();
+	const embedDash = loadLuciModule(path.join(RES, 'network-topology', 'dashboard.js'), embedEnv, { requires });
+	const embedInit = await embedDash.fetchInitial();
+	const embedCtrl = embedDash.createController(embedInit, { embedded: true, usePoll: false });
+	assert.equal(embedCtrl.root.querySelectorAll('.nt-view-tabs').length, 0);
+	assert.equal(embedCtrl.root.querySelectorAll('.nt-row-edit-btn').length, 0);
+	assert.ok(embedCtrl.root.querySelector('.nt-topo-infra-head'), 'embedded widget reflects saved AP configuration');
+	embedCtrl.destroy();
+});
+

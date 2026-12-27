@@ -1,12 +1,22 @@
-// Read-only network topology RPCD helper (bridge FDB + kernel default routes).
+// Network topology RPCD helper (bridge FDB + kernel default routes + isolated topology config).
 // Adapted from luci-theme-carbon's luci.carbon_topology (Apache-2.0).
 //
 // ubus object luci.network_topology, loaded by rpcd-mod-ucode:
-//   wired  - hosts learned by Linux bridges (RTM_GETNEIGH AF_BRIDGE) with sysfs
-//            brforward flood guard (FDB_LIMIT=4096) and 30 s signature cache,
-//            plus swconfig switch_vlan mapping from /etc/board.json & network UCI.
-//   routes - kernel active unicast default routes (IPv4 & IPv6) via FIB match
-//            against RFC 5737 / RFC 3849 documentation addresses (zero packets sent).
+//   wired         - hosts learned by Linux bridges (RTM_GETNEIGH AF_BRIDGE) with sysfs
+//                   brforward flood guard (FDB_LIMIT=4096) and 30 s signature cache,
+//                   plus swconfig switch_vlan mapping from /etc/board.json & network UCI.
+//   routes        - kernel active unicast default routes (IPv4 & IPv6) via FIB match
+//                   against RFC 5737 / RFC 3849 documentation addresses (zero packets sent).
+//   config        - read saved node/port overrides & settings from /etc/config/network-topology.
+//   set_settings  - update global settings in /etc/config/network-topology.
+//   set_node      - create/update a MAC-keyed node override (ap | switch | client).
+//   delete_node   - remove a MAC-keyed node override and clear dangling parent links.
+//   set_port      - create/update a netdev port override (ap | switch).
+//   delete_port   - remove a netdev port override and clear dangling parent links.
+//
+// Security boundaries:
+//   - /etc/config/network and /etc/board.json are strictly read-only.
+//   - Writes are restricted exclusively to /etc/config/network-topology via uci cursor API.
 
 'use strict';
 
@@ -14,12 +24,17 @@
 // fails cleanly at load time without touching shared ucode module state on 23.05.
 import * as rtnl from 'rtnl';
 import { cursor } from 'uci';
-import { lsdir, readfile } from 'fs';
+import { lsdir, readfile, stat, writefile } from 'fs';
 
 const NET = '/sys/class/net';
 const ARP = '/proc/net/arp';
 const BOARD = '/etc/board.json';
 const NETWORK = 'network';
+const TOPO_CONFIG = 'network-topology';
+const TOPO_CONFIG_PATH = '/etc/config/network-topology';
+const MAX_NODES = 128;
+const MAX_PORTS = 32;
+const MAX_LABEL = 48;
 const ARP_MAX = 262144;
 const BOARD_MAX = 65536;
 const MAX_HOSTS = 512;
@@ -47,9 +62,13 @@ const RE_SWITCH = /^[A-Za-z0-9_.-]{1,32}$/;
 const RE_ROLE = /^[a-z0-9]{1,16}$/;
 const RE_VID = /^[0-9]{1,4}$/;
 const RE_VLAN_DEV = /^[A-Za-z0-9_-]{1,10}\.([0-9]{1,4})$/;
+const RE_COLONS = /:/g;
+const RE_NON_UCI = /[^a-z0-9]/g;
+const RE_PARENT_PORT = /^port:([A-Za-z0-9_.-]{1,15})$/;
 
 let fdb_last = null;
 let fdb_le = null;
+let cfg_rev = 0;
 
 function norm_mac(v) {
 	if (type(v) != 'string')
@@ -369,6 +388,143 @@ function switches() {
 	return out;
 }
 
+function has_ctrl(s) {
+	for (let i = 0; i < length(s); i++) {
+		let ch = ord(s, i);
+		if (ch < 32 || ch == 127)
+			return true;
+	}
+	return false;
+}
+
+function clean_label(v) {
+	if (type(v) != 'string')
+		return '';
+	let s = trim(v);
+	if (!length(s) || has_ctrl(s))
+		return '';
+	return s;
+}
+
+function to_bool(v) {
+	return v === true || v === 1 || v === '1' || v === 'true';
+}
+
+function node_sid(mac) {
+	return 'node_' + replace(mac, RE_COLONS, '');
+}
+
+function norm_role(v, allow_client) {
+	if (type(v) != 'string')
+		return null;
+	let r = lc(trim(v));
+	if (r == 'ap' || r == 'switch')
+		return r;
+	if (allow_client && r == 'client')
+		return r;
+	return null;
+}
+
+function norm_parent(v) {
+	if (v == null)
+		return '';
+	if (type(v) != 'string')
+		return null;
+	let s = trim(v);
+	if (!length(s))
+		return '';
+	let mp = match(s, RE_PARENT_PORT);
+	if (mp) {
+		let d = netdev(mp[1]);
+		return d ? 'port:' + d : null;
+	}
+	return norm_mac(s);
+}
+
+function read_config() {
+	let settings = { single_ap_fallback: false, show_offline: true };
+	let nodes = [], ports = [];
+
+	if (!stat(TOPO_CONFIG_PATH))
+		return { settings, nodes, ports, rev: cfg_rev };
+
+	let c = cursor();
+	if (!c.load(TOPO_CONFIG))
+		return { settings, nodes, ports, rev: cfg_rev };
+
+	let main = c.get_all(TOPO_CONFIG, 'main');
+	if (type(main) == 'object') {
+		settings.single_ap_fallback = to_bool(main.single_ap_fallback);
+		if (main.show_offline != null)
+			settings.show_offline = to_bool(main.show_offline);
+	}
+
+	c.foreach(TOPO_CONFIG, 'node', (s) => {
+		if (length(nodes) >= MAX_NODES)
+			return false;
+		let mac = norm_mac(s.mac);
+		let role = norm_role(s.role, true);
+		if (!mac || !role)
+			return;
+		let label = clean_label(s.label);
+		if (length(label) > MAX_LABEL)
+			label = substr(label, 0, MAX_LABEL);
+		let parent = norm_parent(s.parent);
+		if (parent == null || parent == mac)
+			parent = '';
+		push(nodes, { mac, role, label, parent });
+	});
+
+	c.foreach(TOPO_CONFIG, 'port', (s) => {
+		if (length(ports) >= MAX_PORTS)
+			return false;
+		let port = netdev(s.port);
+		let role = norm_role(s.role, false);
+		if (!port || !role)
+			return;
+		let label = clean_label(s.label);
+		if (length(label) > MAX_LABEL)
+			label = substr(label, 0, MAX_LABEL);
+		push(ports, { port, role, label });
+	});
+
+	sort(nodes, (a, b) => {
+		let ka = a.role + '|' + lc(length(a.label) ? a.label : a.mac);
+		let kb = b.role + '|' + lc(length(b.label) ? b.label : b.mac);
+		return (ka < kb) ? -1 : ((ka > kb) ? 1 : 0);
+	});
+	sort(ports, (a, b) => (a.port < b.port) ? -1 : ((a.port > b.port) ? 1 : 0));
+
+	return { settings, nodes, ports, rev: cfg_rev };
+}
+
+function ensure_config_cursor() {
+	if (!stat(TOPO_CONFIG_PATH) && writefile(TOPO_CONFIG_PATH, '') == null)
+		return { ok: false, error: 'Unable to create /etc/config/network-topology.' };
+	let c = cursor();
+	if (!c.load(TOPO_CONFIG))
+		return { ok: false, error: 'Unable to load /etc/config/network-topology.' };
+	return { ok: true, cursor: c };
+}
+
+function would_cycle(nodes, mac, parent) {
+	if (!length(parent) || substr(parent, 0, 5) == 'port:')
+		return false;
+	let by_mac = {};
+	for (let n in nodes)
+		by_mac[n.mac] = n.parent;
+	let visited = {};
+	visited[mac] = true;
+	let cur = parent;
+	while (length(cur) && substr(cur, 0, 5) != 'port:') {
+		if (visited[cur])
+			return true;
+		visited[cur] = true;
+		cur = by_mac[cur] ?? '';
+	}
+	return false;
+}
+
 const methods = {
 	wired: {
 		call: function() {
@@ -385,6 +541,229 @@ const methods = {
 	routes: {
 		call: function() {
 			return { routes: routes() };
+		}
+	},
+
+	config: {
+		call: function() {
+			return read_config();
+		}
+	},
+
+	set_settings: {
+		args: {
+			single_ap_fallback: false,
+			show_offline: true
+		},
+		call: function(req) {
+			let args = req.args ?? {};
+			let loaded = ensure_config_cursor();
+			if (!loaded.ok)
+				return loaded;
+			let c = loaded.cursor;
+			c.set(TOPO_CONFIG, 'main', 'settings');
+			c.set(TOPO_CONFIG, 'main', 'single_ap_fallback', to_bool(args.single_ap_fallback) ? '1' : '0');
+			c.set(TOPO_CONFIG, 'main', 'show_offline', args.show_offline == null || to_bool(args.show_offline) ? '1' : '0');
+			c.save(TOPO_CONFIG);
+			c.commit(TOPO_CONFIG);
+			cfg_rev++;
+			return { ok: true, config: read_config() };
+		}
+	},
+
+	set_node: {
+		args: {
+			mac: '',
+			role: '',
+			label: '',
+			parent: ''
+		},
+		call: function(req) {
+			let args = req.args ?? {};
+			let mac = norm_mac(args.mac);
+			if (!mac)
+				return { ok: false, error: 'A valid MAC address is required.' };
+
+			let role = norm_role(args.role, true);
+			if (!role)
+				return { ok: false, error: 'Role must be ap, switch, or client.' };
+
+			if (args.label != null && type(args.label) != 'string')
+				return { ok: false, error: 'Label must be text.' };
+			let raw_label = (type(args.label) == 'string') ? trim(args.label) : '';
+			if (length(raw_label) && has_ctrl(raw_label))
+				return { ok: false, error: 'Label contains invalid control characters.' };
+			if (length(raw_label) > MAX_LABEL)
+				return { ok: false, error: 'Label must be 48 characters or fewer.' };
+			let label = raw_label;
+
+			let parent = norm_parent(args.parent);
+			if (parent == null)
+				return { ok: false, error: 'Parent must be empty, a MAC address, or port:<name>.' };
+			if (parent == mac)
+				return { ok: false, error: 'A device cannot be its own parent.' };
+
+			let existing = read_config().nodes;
+			let sid = node_sid(mac);
+			let found = false;
+			for (let n in existing) {
+				if (n.mac == mac) {
+					found = true;
+					break;
+				}
+			}
+			if (!found && length(existing) >= MAX_NODES)
+				return { ok: false, error: 'Maximum number of configured nodes reached.' };
+
+			if (would_cycle(existing, mac, parent))
+				return { ok: false, error: 'That parent link would create a loop.' };
+
+			let loaded = ensure_config_cursor();
+			if (!loaded.ok)
+				return loaded;
+			let c = loaded.cursor;
+			c.set(TOPO_CONFIG, sid, 'node');
+			c.set(TOPO_CONFIG, sid, 'mac', mac);
+			c.set(TOPO_CONFIG, sid, 'role', role);
+			if (length(label))
+				c.set(TOPO_CONFIG, sid, 'label', label);
+			else
+				c.delete(TOPO_CONFIG, sid, 'label');
+			if (length(parent))
+				c.set(TOPO_CONFIG, sid, 'parent', parent);
+			else
+				c.delete(TOPO_CONFIG, sid, 'parent');
+
+			c.save(TOPO_CONFIG);
+			c.commit(TOPO_CONFIG);
+			cfg_rev++;
+			return { ok: true, config: read_config() };
+		}
+	},
+
+	delete_node: {
+		args: {
+			mac: ''
+		},
+		call: function(req) {
+			let mac = norm_mac(req.args?.mac);
+			if (!mac)
+				return { ok: false, error: 'A valid MAC address is required.' };
+			if (!stat(TOPO_CONFIG_PATH))
+				return { ok: true, config: read_config() };
+			let loaded = ensure_config_cursor();
+			if (!loaded.ok)
+				return loaded;
+			let c = loaded.cursor;
+			c.delete(TOPO_CONFIG, node_sid(mac));
+			c.foreach(TOPO_CONFIG, 'node', (s) => {
+				if (norm_mac(s.parent) == mac)
+					c.delete(TOPO_CONFIG, s['.name'], 'parent');
+			});
+			c.save(TOPO_CONFIG);
+			c.commit(TOPO_CONFIG);
+			cfg_rev++;
+			return { ok: true, config: read_config() };
+		}
+	},
+
+	set_port: {
+		args: {
+			port: '',
+			role: '',
+			label: ''
+		},
+		call: function(req) {
+			let args = req.args ?? {};
+			let port = netdev(args.port);
+			if (!port)
+				return { ok: false, error: 'A valid port interface name is required.' };
+
+			let role = norm_role(args.role, false);
+			if (!role)
+				return { ok: false, error: 'Port role must be ap or switch.' };
+
+			if (args.label != null && type(args.label) != 'string')
+				return { ok: false, error: 'Label must be text.' };
+			let raw_label = (type(args.label) == 'string') ? trim(args.label) : '';
+			if (length(raw_label) && has_ctrl(raw_label))
+				return { ok: false, error: 'Label contains invalid control characters.' };
+			if (length(raw_label) > MAX_LABEL)
+				return { ok: false, error: 'Label must be 48 characters or fewer.' };
+			let label = raw_label;
+
+			let loaded = ensure_config_cursor();
+			if (!loaded.ok)
+				return loaded;
+			let c = loaded.cursor;
+
+			let sid = null, used = {}, count = 0;
+			c.foreach(TOPO_CONFIG, 'port', (s) => {
+				let nm = s['.name'];
+				if (nm)
+					used[nm] = true;
+				count++;
+				if (s.port == port && !sid)
+					sid = nm;
+			});
+
+			if (!sid) {
+				if (count >= MAX_PORTS)
+					return { ok: false, error: 'Maximum number of configured ports reached.' };
+				let base = 'port_' + replace(lc(port), RE_NON_UCI, '_');
+				sid = base;
+				let idx = 2;
+				while (used[sid]) {
+					sid = base + '_' + idx;
+					idx++;
+				}
+			}
+
+			c.set(TOPO_CONFIG, sid, 'port');
+			c.set(TOPO_CONFIG, sid, 'port', port);
+			c.set(TOPO_CONFIG, sid, 'role', role);
+			if (length(label))
+				c.set(TOPO_CONFIG, sid, 'label', label);
+			else
+				c.delete(TOPO_CONFIG, sid, 'label');
+
+			c.save(TOPO_CONFIG);
+			c.commit(TOPO_CONFIG);
+			cfg_rev++;
+			return { ok: true, config: read_config() };
+		}
+	},
+
+	delete_port: {
+		args: {
+			port: ''
+		},
+		call: function(req) {
+			let port = netdev(req.args?.port);
+			if (!port)
+				return { ok: false, error: 'A valid port interface name is required.' };
+			if (!stat(TOPO_CONFIG_PATH))
+				return { ok: true, config: read_config() };
+			let loaded = ensure_config_cursor();
+			if (!loaded.ok)
+				return loaded;
+			let c = loaded.cursor;
+			let del = [];
+			c.foreach(TOPO_CONFIG, 'port', (s) => {
+				if (s.port == port && s['.name'])
+					push(del, s['.name']);
+			});
+			for (let sid in del)
+				c.delete(TOPO_CONFIG, sid);
+			let pref = 'port:' + port;
+			c.foreach(TOPO_CONFIG, 'node', (s) => {
+				if (s.parent == pref)
+					c.delete(TOPO_CONFIG, s['.name'], 'parent');
+			});
+			c.save(TOPO_CONFIG);
+			c.commit(TOPO_CONFIG);
+			cfg_rev++;
+			return { ok: true, config: read_config() };
 		}
 	}
 };

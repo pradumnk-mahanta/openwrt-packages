@@ -16,6 +16,12 @@ const callIfaces = rpc.declare({ object: 'network.interface', method: 'dump', ex
 const callAllDevices = rpc.declare({ object: 'network.device', method: 'status', expect: { '': {} } });
 const callTopoWired = rpc.declare({ object: 'luci.network_topology', method: 'wired', expect: { '': {} }, reject: true, nobatch: true });
 const callTopoRoutes = rpc.declare({ object: 'luci.network_topology', method: 'routes', expect: { '': {} }, reject: true, nobatch: true });
+const callTopoConfig = rpc.declare({ object: 'luci.network_topology', method: 'config', expect: { '': {} }, reject: true, nobatch: true });
+const callTopoSetSettings = rpc.declare({ object: 'luci.network_topology', method: 'set_settings', params: ['single_ap_fallback', 'show_offline'], expect: { '': {} }, reject: true, nobatch: true });
+const callTopoSetNode = rpc.declare({ object: 'luci.network_topology', method: 'set_node', params: ['mac', 'role', 'label', 'parent'], expect: { '': {} }, reject: true, nobatch: true });
+const callTopoDeleteNode = rpc.declare({ object: 'luci.network_topology', method: 'delete_node', params: ['mac'], expect: { '': {} }, reject: true, nobatch: true });
+const callTopoSetPort = rpc.declare({ object: 'luci.network_topology', method: 'set_port', params: ['port', 'role', 'label'], expect: { '': {} }, reject: true, nobatch: true });
+const callTopoDeletePort = rpc.declare({ object: 'luci.network_topology', method: 'delete_port', params: ['port'], expect: { '': {} }, reject: true, nobatch: true });
 const callLeases = rpc.declare({ object: 'luci-rpc', method: 'getDHCPLeases', expect: { '': {} } });
 const callLuciWireless = rpc.declare({ object: 'luci-rpc', method: 'getWirelessDevices', reject: true });
 const callWireless = rpc.declare({ object: 'network.wireless', method: 'status', reject: true });
@@ -218,7 +224,8 @@ async function fetchSlowState(opts) {
 		safe(() => fs.read('/proc/net/arp')),
 		hintsFresh ? Promise.resolve(undefined) : safe(() => callHostHints()),
 		skipTopo ? Promise.resolve({ skipped: true }) : callTopo(() => callTopoWired()),
-		skipTopo ? Promise.resolve({ skipped: true }) : callTopo(() => callTopoRoutes())
+		skipTopo ? Promise.resolve({ skipped: true }) : callTopo(() => callTopoRoutes()),
+		skipTopo ? Promise.resolve({ skipped: true }) : callTopo(() => callTopoConfig())
 	]);
 
 	const wireless = sr[3] && typeof sr[3] === 'object' ? sr[3] : null;
@@ -237,7 +244,8 @@ async function fetchSlowState(opts) {
 		hints: sr[6] && typeof sr[6] === 'object' ? sr[6] : undefined,
 		hintsAt: (sr[6] && typeof sr[6] === 'object') ? Date.now() : null,
 		wiredOut: sr[7],
-		routesOut: sr[8]
+		routesOut: sr[8],
+		configOut: sr[9]
 	};
 }
 
@@ -281,6 +289,14 @@ function createController(initial, opts) {
 		fdbSwitches: null,
 		routes: null,
 		gateways: null,
+		config: topo.topologyModel.normalizeConfig(null),
+		configAvailable: true,
+		configSig: '',
+		configLoaded: false,
+		deviceAssignments: Object.create(null),
+		lanPorts: [],
+		activeTab: 'topology',
+		editingMac: null,
 		wiredMacs: null,
 		wiredMacKey: '',
 		topoRates: new Map(),
@@ -300,6 +316,16 @@ function createController(initial, opts) {
 	if (initial.allDevs) {
 		const initUpd = topo.topologyModel.updateRates(null, initial.allDevs, initial.allDevsAt || Date.now());
 		st.topoPrevDevs = initUpd.next;
+	}
+
+	function applyConfig(raw) {
+		const next = topo.topologyModel.normalizeConfig(raw);
+		const sig = JSON.stringify(next);
+		const changed = sig !== st.configSig;
+		st.config = next;
+		st.configSig = sig;
+		st.configLoaded = true;
+		return changed;
 	}
 
 	function applySlowFields(s) {
@@ -345,6 +371,15 @@ function createController(initial, opts) {
 			const val = s.routesOut.ok ? s.routesOut.val : null;
 			st.routes = val && Array.isArray(val.routes) ? val.routes : null;
 		}
+		if (s.configOut && s.configOut.unavail) {
+			st.configAvailable = false;
+			if (!st.configLoaded) applyConfig(null);
+		}
+		else if (s.configOut && !s.configOut.skipped && s.configOut.ok) {
+			st.configAvailable = true;
+			if (s.configOut.val && typeof s.configOut.val === 'object') applyConfig(s.configOut.val);
+			else if (!st.configLoaded) applyConfig(null);
+		}
 		if (anyUnavail) st.topoBackendRetryAt = Date.now() + 60000;
 		else if ((s.wiredOut && s.wiredOut.ok) || (s.routesOut && s.routesOut.ok)) st.topoBackendRetryAt = 0;
 	}
@@ -383,6 +418,37 @@ function createController(initial, opts) {
 		embedded ? null : h('p', { class: 'cbi-map-descr', text: t('Live gateway path, wireless radios, wired ports, and connected clients.') })
 	]);
 
+	let tabBtnTopo = null;
+	let tabBtnCfg = null;
+	let tabCfgCount = null;
+	const topologyViewWrap = h('div', { class: 'nt-view-pane nt-view-topology' });
+	const configViewEl = h('div', { class: 'nt-view-pane nt-view-config hidden' });
+
+	if (!embedded) {
+		tabCfgCount = h('span', { class: 'nt-view-tab-count hidden' });
+		tabBtnTopo = h('button', {
+			type: 'button',
+			class: 'nt-view-tab-btn is-active',
+			role: 'tab',
+			'aria-selected': 'true',
+			text: t('Topology')
+		});
+		tabBtnCfg = h('button', {
+			type: 'button',
+			class: 'nt-view-tab-btn',
+			role: 'tab',
+			'aria-selected': 'false'
+		}, [
+			h('span', { class: 'nt-view-tab-ico', html: icon('sliders') }),
+			h('span', { text: t('Configuration') }),
+			tabCfgCount
+		]);
+		const tabBar = h('div', { class: 'nt-view-tabs', role: 'tablist', 'aria-label': t('Network topology views') }, [tabBtnTopo, tabBtnCfg]);
+		root.appendChild(tabBar);
+	}
+	root.appendChild(topologyViewWrap);
+	if (!embedded) root.appendChild(configViewEl);
+
 	/* ---- Topology Panel ---- */
 	const topoPanel = new topo.TopologyPanel({
 		urls,
@@ -391,7 +457,7 @@ function createController(initial, opts) {
 		onFilter: (filter) => applyClientFilter(filter),
 		onNavigate: (key) => { if (urls[key]) window.location.assign(urls[key]); }
 	});
-	root.appendChild(topoPanel.el);
+	topologyViewWrap.appendChild(topoPanel.el);
 
 	/* ---- Discovered Devices Section ---- */
 	const clientCountEl = h('span', { class: 'nt-count' });
@@ -492,7 +558,7 @@ function createController(initial, opts) {
 		]),
 		clientsCard
 	]);
-	root.appendChild(clientsSection);
+	topologyViewWrap.appendChild(clientsSection);
 
 	const rateNodes = new Map();
 
@@ -500,6 +566,10 @@ function createController(initial, opts) {
 		if (!f) return true;
 		if (f.type === 'ssid') return !!(f.ifname && d.wifi && d.wifiIfname === f.ifname);
 		if (f.type === 'radio') return !!(d.wifi && Array.isArray(f.ifnames) && f.ifnames.indexOf(d.wifiIfname) >= 0);
+		if (f.type === 'infra') {
+			const mac = String(d.macaddr || '').toLowerCase();
+			return !!(mac && Array.isArray(f.macs) && f.macs.indexOf(mac) >= 0);
+		}
 		if (f.type === 'wired') {
 			if (d.wifi || d.gateway) return false;
 			return st.wiredMacs ? st.wiredMacs.has(String(d.macaddr || '').toLowerCase()) : true;
@@ -614,10 +684,19 @@ function createController(initial, opts) {
 		const collapsed = cols.trim().split(/\s+/).filter(Boolean).length > 1 ? 12 : 8;
 		const limit = st.showAll ? filtered.length : collapsed;
 
+		function cfgNodeFor(mac) {
+			const m = topo.normMac(mac);
+			if (!m) return null;
+			return st.config.nodes.find((n) => n.mac === m) || null;
+		}
+
 		filtered.slice(0, limit).forEach((d) => {
 			const id = brands.identify(d.hostname, d.macaddr);
 			const kind = id.brand ? id.brand.n : (id.type ? t(TYPE_LABEL[id.type]) : null);
-			const name = d.hostname || (kind ? t('%s device', kind) : t('Unknown device'));
+			const mac = String(d.macaddr || '').toLowerCase();
+			const cfgNode = cfgNodeFor(mac);
+			const assigned = st.deviceAssignments && st.deviceAssignments[mac] ? st.deviceAssignments[mac] : null;
+			const name = (cfgNode && cfgNode.label) || d.hostname || (kind ? t('%s device', kind) : t('Unknown device'));
 			let lease = '';
 			if (d.gateway) lease = t('Gateway');
 			else if (d.lease) {
@@ -632,29 +711,121 @@ function createController(initial, opts) {
 			const speeds = h('span', { class: 'nt-device-rates hidden' }, [down, up]);
 			rateNodes.set(d.macaddr, { row: speeds, down, up });
 
-			clientList.appendChild(h('li', { class: 'nt-list-item' }, [
-				deviceAvatar(d, id),
-				h('div', { class: 'nt-list-main' }, [
-					h('span', { class: 'nt-list-title', text: name }),
-					h('span', { class: 'nt-list-sub' }, [
-						kind ? h('span', { class: 'nt-kind', text: kind }) : null,
-						h('span', { class: 'nt-mono', text: d.ipaddr || d.ip6addr || '' })
+			const effectiveId = (cfgNode && (cfgNode.role === 'ap' || cfgNode.role === 'switch'))
+				? { brand: null, type: cfgNode.role, priv: id.priv }
+				: id;
+
+			const roleTag = cfgNode
+				? (cfgNode.role === 'ap'
+					? h('span', { class: 'nt-tag nt-tag-ap', text: t('AP') })
+					: (cfgNode.role === 'switch'
+						? h('span', { class: 'nt-tag nt-tag-switch', text: t('Switch') })
+						: h('span', { class: 'nt-tag nt-tag-pin', text: t('Pinned') })))
+				: null;
+			const assignedTitle = assigned ? topo.assignSourceLabel(assigned.source, assigned.viaPort) : '';
+			const assignedTag = (assigned && assigned.nodeLabel)
+				? h('span', { class: 'nt-tag' + (assigned.role === 'ap' ? ' nt-tag-ap' : ' nt-tag-switch'), title: assignedTitle || undefined, text: '→ ' + assigned.nodeLabel })
+				: null;
+
+			let editBtn = null;
+			let editorEl = null;
+			const isEditing = !embedded && st.editingMac === mac;
+			if (!embedded && !d.gateway && st.configAvailable) {
+				editBtn = h('button', {
+					type: 'button',
+					class: 'nt-row-edit-btn' + (isEditing ? ' is-active' : ''),
+					'aria-label': t('Configure device'),
+					title: t('Mark as AP, switch, or pin parent'),
+					html: icon('edit')
+				});
+				editBtn.addEventListener('click', () => {
+					st.editingMac = isEditing ? null : mac;
+					paintClients();
+				});
+			}
+
+			if (isEditing) {
+				const roleSel = buildSelect([
+					{ value: 'auto', label: t('Default (client)') },
+					{ value: 'ap', label: t('Access point') },
+					{ value: 'switch', label: t('Switch') },
+					{ value: 'client', label: t('Wired client (no AP fallback)') }
+				], cfgNode ? cfgNode.role : 'auto', { class: 'cbi-input-select nt-cfg-select', 'aria-label': t('Device role') });
+				const labelInput = h('input', {
+					type: 'text',
+					class: 'cbi-input-text nt-cfg-input',
+					maxlength: '48',
+					placeholder: d.hostname || t('Custom label (optional)')
+				});
+				labelInput.value = cfgNode ? cfgNode.label : '';
+				const parentSel = buildSelect(parentOptions(mac), cfgNode ? cfgNode.parent : '', { class: 'cbi-input-select nt-cfg-select', 'aria-label': t('Connected to') });
+				const errEl = h('span', { class: 'nt-cfg-inline-err hidden', role: 'alert' });
+				const saveBtn = h('button', { type: 'button', class: 'cbi-button cbi-button-apply nt-cfg-btn-sm', text: t('Save') });
+				const cancelBtn = h('button', { type: 'button', class: 'cbi-button nt-cfg-btn-sm', text: t('Cancel') });
+
+				saveBtn.addEventListener('click', async () => {
+					saveBtn.disabled = true;
+					errEl.classList.add('hidden');
+					const role = roleSel.value;
+					const res = role === 'auto'
+						? await runConfigOp(() => callTopoDeleteNode(mac), t('Device override removed.'))
+						: await runConfigOp(() => callTopoSetNode(mac, role, labelInput.value.trim(), parentSel.value), t('Saved device configuration.'));
+					saveBtn.disabled = false;
+					if (res && res.ok) {
+						st.editingMac = null;
+						paintClients();
+					}
+					else if (res && res.error) {
+						errEl.textContent = res.error;
+						errEl.classList.remove('hidden');
+					}
+				});
+				cancelBtn.addEventListener('click', () => {
+					st.editingMac = null;
+					paintClients();
+				});
+
+				editorEl = h('div', { class: 'nt-row-editor' }, [
+					h('div', { class: 'nt-row-editor-fields' }, [
+						roleSel,
+						labelInput,
+						parentSel
 					]),
-					speeds
-				]),
-				h('div', { class: 'nt-list-aside' }, [
-					h('span', { class: 'nt-mono nt-hide-sm', text: (d.macaddr || '').toUpperCase() }),
-					h('span', { class: 'nt-tag-row' }, [
-						d.wifi ? h('span', {
-							class: 'nt-tag nt-tag-wifi',
-							title: t('Connected over Wi-Fi') + (wifiText ? ' · ' + wifiText : ''),
-							html: icon('wifi') + '<span class="nt-tag-text">' + topo.esc(wifiText || t('Wi-Fi')) + '</span>'
-						}) : null,
-						(!d.wifi && d.port) ? h('span', { class: 'nt-tag nt-mono', text: d.port }) : null,
-						id.priv ? h('span', { class: 'nt-tag', title: t('Randomised MAC address'), text: t('Private') }) : null,
-						lease ? h('span', { class: 'nt-device-source', text: lease }) : null
+					h('div', { class: 'nt-row-editor-actions' }, [errEl, cancelBtn, saveBtn])
+				]);
+			}
+
+			clientList.appendChild(h('li', { class: 'nt-list-item' + (isEditing ? ' is-editing' : '') }, [
+				h('div', { class: 'nt-list-row' }, [
+					deviceAvatar(d, effectiveId),
+					h('div', { class: 'nt-list-main' }, [
+						h('span', { class: 'nt-list-title', text: name }),
+						h('span', { class: 'nt-list-sub' }, [
+							kind ? h('span', { class: 'nt-kind', text: kind }) : null,
+							h('span', { class: 'nt-mono', text: d.ipaddr || d.ip6addr || '' })
+						]),
+						speeds
+					]),
+					h('div', { class: 'nt-list-aside' }, [
+						h('span', { class: 'nt-list-aside-top' }, [
+							h('span', { class: 'nt-mono nt-hide-sm', text: (d.macaddr || '').toUpperCase() }),
+							editBtn
+						]),
+						h('span', { class: 'nt-tag-row' }, [
+							roleTag,
+							assignedTag,
+							d.wifi ? h('span', {
+								class: 'nt-tag nt-tag-wifi',
+								title: t('Connected over Wi-Fi') + (wifiText ? ' · ' + wifiText : ''),
+								html: icon('wifi') + '<span class="nt-tag-text">' + topo.esc(wifiText || t('Wi-Fi')) + '</span>'
+							}) : null,
+							(!d.wifi && d.port) ? h('span', { class: 'nt-tag nt-mono', text: d.port }) : null,
+							id.priv ? h('span', { class: 'nt-tag', title: t('Randomised MAC address'), text: t('Private') }) : null,
+							lease ? h('span', { class: 'nt-device-source', text: lease }) : null
+						])
 					])
-				])
+				]),
+				editorEl
 			]));
 		});
 
@@ -683,16 +854,27 @@ function createController(initial, opts) {
 			switches: st.fdbSwitches,
 			routes: st.routes,
 			gateways: st.gateways,
+			config: st.config,
 			devRates: st.topoRates,
 			deviceRates: st.rateData ? st.rateData.rates : null
 		});
 		const macs = model.wired && Array.isArray(model.wired.macs) ? model.wired.macs : null;
 		const nextKey = macs ? macs.join(',') : '';
+		const prevAssignKey = JSON.stringify(st.deviceAssignments);
+		const nextAssign = model.deviceAssignments || Object.create(null);
+		const assignChanged = JSON.stringify(nextAssign) !== prevAssignKey;
 		const changed = (!!macs !== !!st.wiredMacs) || nextKey !== st.wiredMacKey;
 		st.wiredMacs = macs ? new Set(macs) : null;
 		st.wiredMacKey = nextKey;
-		topoPanel.render(model);
-		if (changed && (st.clientFilter && st.clientFilter.type === 'wired' || st.scopeFilter === 'wired'))
+		st.deviceAssignments = nextAssign;
+		st.lanPorts = Array.isArray(model.lanPorts) ? model.lanPorts : [];
+		if (st.activeTab === 'topology') {
+			topoPanel.render(model);
+		}
+		else {
+			topoPanel.stopFlows();
+		}
+		if ((changed && (st.clientFilter && st.clientFilter.type === 'wired' || st.scopeFilter === 'wired')) || (assignChanged && st.editingMac == null))
 			paintClients();
 	}
 
@@ -721,6 +903,511 @@ function createController(initial, opts) {
 		st.rateNext = rNow + (st.rateData ? st.rateData.interval : 60) * 1000;
 		paintDeviceRates();
 		if (topoPanel.expanded) paintTopology();
+	}
+
+	function buildSelect(options, value, attrs) {
+		const sel = h('select', attrs || {});
+		const val = value == null ? '' : String(value);
+		(options || []).forEach((o) => {
+			const opt = h('option', { value: o.value, text: o.label });
+			if (o.value === val) opt.selected = true;
+			sel.appendChild(opt);
+		});
+		sel.value = val;
+		return sel;
+	}
+
+	function parentOptions(excludeMac, includeSelfMode) {
+		const ex = topo.normMac(excludeMac);
+		const opts = [{ value: '', label: includeSelfMode ? t('Wired client (auto port)') : t('Auto (detect from FDB)') }];
+		const seenPort = new Set();
+		st.config.ports.forEach((p) => {
+			seenPort.add(p.port);
+			opts.push({
+				value: 'port:' + p.port,
+				label: (p.label || p.port) + ' (' + (p.role === 'ap' ? t('AP port') : t('Switch port')) + ' · ' + p.port + ')'
+			});
+		});
+		st.config.nodes.forEach((n) => {
+			if (n.role !== 'ap' && n.role !== 'switch') return;
+			if (ex && n.mac === ex) return;
+			opts.push({
+				value: n.mac,
+				label: (n.label || n.mac.toUpperCase()) + ' (' + (n.role === 'ap' ? t('AP') : t('Switch')) + ')'
+			});
+		});
+		st.lanPorts.forEach((port) => {
+			if (seenPort.has(port)) return;
+			opts.push({ value: 'port:' + port, label: t('Port %s', port) });
+		});
+		return opts;
+	}
+
+	function discoveredPickerOptions(role, excludeConfigured) {
+		const used = new Set(st.config.nodes.map((n) => n.mac));
+		const list = (Array.isArray(st.devices) ? st.devices : []).filter((d) => {
+			if (!d || d.gateway) return false;
+			const m = topo.normMac(d.macaddr);
+			if (!m) return false;
+			if (excludeConfigured && used.has(m)) return false;
+			return true;
+		}).map((d) => {
+			const mac = String(d.macaddr || '').toLowerCase();
+			const id = brands.identify(d.hostname, mac);
+			const suggested = !!(role && (role === 'ap' || role === 'switch') && id.type === role);
+			const kind = id.brand ? id.brand.n : (id.type ? t(TYPE_LABEL[id.type]) : '');
+			const title = d.hostname || (kind ? t('%s device', kind) : mac.toUpperCase());
+			const meta = [d.ipaddr || d.ip6addr || '', mac.toUpperCase(), d.port || ''].filter(Boolean).join(' · ');
+			return {
+				value: mac,
+				label: (suggested ? '★ ' : '') + title + (meta ? ' (' + meta + ')' : '') + (suggested ? ' — ' + t('Suggested') : ''),
+				suggested,
+				sortName: title.toLowerCase()
+			};
+		});
+		list.sort((a, b) => (a.suggested === b.suggested ? (a.sortName < b.sortName ? -1 : (a.sortName > b.sortName ? 1 : 0)) : (a.suggested ? -1 : 1)));
+		return list;
+	}
+
+	function syncTabBadge() {
+		if (!tabCfgCount) return;
+		const total = st.config.nodes.filter((n) => n.role === 'ap' || n.role === 'switch').length + st.config.ports.length;
+		tabCfgCount.textContent = total > 0 ? String(total) : '';
+		tabCfgCount.classList.toggle('hidden', total === 0);
+	}
+
+	const cfgToastEl = h('div', { class: 'nt-cfg-toast hidden', role: 'status', 'aria-live': 'polite' });
+	let cfgToastTimer = null;
+	const cfgAddOpen = { ap: false, switch: false, client: false };
+
+	function showConfigToast(msg, isError) {
+		if (embedded) return;
+		if (cfgToastTimer) {
+			if (typeof window.clearTimeout === 'function') window.clearTimeout(cfgToastTimer);
+			cfgToastTimer = null;
+		}
+		cfgToastEl.textContent = msg;
+		cfgToastEl.className = 'nt-cfg-toast' + (isError ? ' is-error' : ' is-ok');
+		if (typeof window.setTimeout === 'function') {
+			cfgToastTimer = window.setTimeout(() => {
+				cfgToastEl.classList.add('hidden');
+				cfgToastTimer = null;
+			}, isError ? 6000 : 3000);
+		}
+	}
+
+	async function runConfigOp(fn, okMsg) {
+		try {
+			const res = await fn();
+			if (!res || !res.ok) {
+				const err = (res && res.error) ? String(res.error) : t('Unable to save topology configuration.');
+				showConfigToast(err, true);
+				return { ok: false, error: err };
+			}
+			st.configAvailable = true;
+			if (res.config) applyConfig(res.config);
+			syncTabBadge();
+			paintTopology();
+			if (!embedded && st.activeTab === 'configuration') renderConfig();
+			showConfigToast(okMsg || t('Saved.'), false);
+			return { ok: true, config: st.config };
+		}
+		catch (e) {
+			const err = (e && e.message) ? String(e.message) : t('Configuration request failed.');
+			showConfigToast(err, true);
+			return { ok: false, error: err };
+		}
+	}
+
+	function findLiveDevice(mac) {
+		const m = topo.normMac(mac);
+		if (!m || !Array.isArray(st.devices)) return null;
+		return st.devices.find((d) => topo.normMac(d && d.macaddr) === m) || null;
+	}
+
+	function renderInfraConfigCard(role, title, descr, emptyText, addBtnLabel) {
+		const isAp = role === 'ap';
+		const nodeEntries = st.config.nodes.filter((n) => n.role === role);
+		const portEntries = st.config.ports.filter((p) => p.role === role);
+		const totalCount = nodeEntries.length + portEntries.length;
+
+		const toggleBtn = h('button', {
+			type: 'button',
+			class: 'cbi-button nt-cfg-btn-sm',
+			html: icon(cfgAddOpen[role] ? 'close' : 'plus') + '<span>' + topo.esc(cfgAddOpen[role] ? t('Close') : addBtnLabel) + '</span>'
+		});
+		toggleBtn.addEventListener('click', () => {
+			cfgAddOpen[role] = !cfgAddOpen[role];
+			renderConfig();
+		});
+
+		const body = h('div', { class: 'nt-cfg-list' });
+
+		if (!totalCount) {
+			body.appendChild(h('p', { class: 'nt-cfg-empty', text: emptyText }));
+		}
+		else {
+			nodeEntries.forEach((entry) => {
+				const live = findLiveDevice(entry.mac);
+				const online = !!(live && (live.active || live.lease || live.port));
+				const labelInput = h('input', {
+					type: 'text',
+					class: 'cbi-input-text nt-cfg-input',
+					maxlength: '48',
+					placeholder: (live && live.hostname) || t('Label (optional)')
+				});
+				labelInput.value = entry.label;
+				const parentSel = buildSelect(parentOptions(entry.mac), entry.parent, {
+					class: 'cbi-input-select nt-cfg-select',
+					'aria-label': t('Uplink')
+				});
+				const saveBtn = h('button', { type: 'button', class: 'cbi-button cbi-button-apply nt-cfg-btn-sm', text: t('Save') });
+				const delBtn = h('button', { type: 'button', class: 'cbi-button nt-cfg-btn-sm nt-cfg-btn-danger', 'aria-label': t('Remove'), title: t('Remove'), html: icon('trash') });
+				saveBtn.addEventListener('click', async () => {
+					saveBtn.disabled = true;
+					await runConfigOp(() => callTopoSetNode(entry.mac, role, labelInput.value.trim(), parentSel.value), t('Saved.'));
+					saveBtn.disabled = false;
+				});
+				delBtn.addEventListener('click', async () => {
+					delBtn.disabled = true;
+					await runConfigOp(() => callTopoDeleteNode(entry.mac), t('Removed.'));
+				});
+				const metaParts = [entry.mac.toUpperCase(), live && (live.ipaddr || live.ip6addr) || '', live && live.port ? t('on %s', live.port) : ''].filter(Boolean);
+				body.appendChild(h('div', { class: 'nt-cfg-row' }, [
+					h('div', { class: 'nt-cfg-row-id' }, [
+						h('span', { class: 'nt-pill sm ' + (online ? 'ok' : 'off'), text: online ? t('Online') : t('Offline') }),
+						h('span', { class: 'nt-mono nt-cfg-meta', text: metaParts.join(' · ') })
+					]),
+					h('div', { class: 'nt-cfg-row-fields' }, [labelInput, parentSel]),
+					h('div', { class: 'nt-cfg-row-actions' }, [saveBtn, delBtn])
+				]));
+			});
+
+			portEntries.forEach((entry) => {
+				const devObj = st.allDevs && st.allDevs[entry.port];
+				const online = !!(devObj && devObj.carrier === true);
+				const labelInput = h('input', {
+					type: 'text',
+					class: 'cbi-input-text nt-cfg-input',
+					maxlength: '48',
+					placeholder: entry.port
+				});
+				labelInput.value = entry.label;
+				const saveBtn = h('button', { type: 'button', class: 'cbi-button cbi-button-apply nt-cfg-btn-sm', text: t('Save') });
+				const delBtn = h('button', { type: 'button', class: 'cbi-button nt-cfg-btn-sm nt-cfg-btn-danger', 'aria-label': t('Remove'), title: t('Remove'), html: icon('trash') });
+				saveBtn.addEventListener('click', async () => {
+					saveBtn.disabled = true;
+					await runConfigOp(() => callTopoSetPort(entry.port, role, labelInput.value.trim()), t('Saved.'));
+					saveBtn.disabled = false;
+				});
+				delBtn.addEventListener('click', async () => {
+					delBtn.disabled = true;
+					await runConfigOp(() => callTopoDeletePort(entry.port), t('Removed.'));
+				});
+				body.appendChild(h('div', { class: 'nt-cfg-row' }, [
+					h('div', { class: 'nt-cfg-row-id' }, [
+						h('span', { class: 'nt-pill sm ' + (online ? 'ok' : 'off'), text: online ? t('Link up') : t('Port') }),
+						h('span', { class: 'nt-mono nt-cfg-meta', text: t('Port %s', entry.port) })
+					]),
+					h('div', { class: 'nt-cfg-row-fields' }, [labelInput]),
+					h('div', { class: 'nt-cfg-row-actions' }, [saveBtn, delBtn])
+				]));
+			});
+		}
+
+		let addForm = null;
+		if (cfgAddOpen[role]) {
+			const pickOpts = discoveredPickerOptions(role, true);
+			const defaultMode = pickOpts.length ? 'device' : (st.lanPorts.length ? 'port' : 'mac');
+			const modeSel = buildSelect([
+				{ value: 'device', label: t('Discovered device') },
+				{ value: 'mac', label: t('Manual MAC address') },
+				{ value: 'port', label: isAp ? t('Dedicated router port') : t('Router port (unmanaged switch)') }
+			], defaultMode, { class: 'cbi-input-select nt-cfg-select', 'aria-label': t('Add mode') });
+
+			const devSel = buildSelect(
+				pickOpts.length ? pickOpts : [{ value: '', label: t('No unconfigured devices available') }],
+				pickOpts.length ? pickOpts[0].value : '',
+				{ class: 'cbi-input-select nt-cfg-select', 'aria-label': t('Device') }
+			);
+			const macInput = h('input', { type: 'text', class: 'cbi-input-text nt-cfg-input nt-mono', placeholder: 'aa:bb:cc:dd:ee:ff' });
+			const portOpts = st.lanPorts.map((p) => ({ value: p, label: p }));
+			const portSel = buildSelect(
+				portOpts.length ? portOpts : [{ value: '', label: t('Enter port name below') }],
+				portOpts.length ? portOpts[0].value : '',
+				{ class: 'cbi-input-select nt-cfg-select', 'aria-label': t('Router port') }
+			);
+			const portCustomInput = h('input', { type: 'text', class: 'cbi-input-text nt-cfg-input nt-mono', placeholder: 'lan2' });
+			const labelInput = h('input', { type: 'text', class: 'cbi-input-text nt-cfg-input', maxlength: '48', placeholder: isAp ? t('e.g. Living Room AP') : t('e.g. Office Switch') });
+			const parentSel = buildSelect(parentOptions(null), '', { class: 'cbi-input-select nt-cfg-select', 'aria-label': t('Uplink') });
+			const submitBtn = h('button', { type: 'button', class: 'cbi-button cbi-button-apply nt-cfg-btn-sm', text: addBtnLabel });
+			const errEl = h('span', { class: 'nt-cfg-inline-err hidden', role: 'alert' });
+
+			const syncMode = () => {
+				const m = modeSel.value;
+				devSel.classList.toggle('hidden', m !== 'device');
+				macInput.classList.toggle('hidden', m !== 'mac');
+				portSel.classList.toggle('hidden', m !== 'port' || !portOpts.length);
+				portCustomInput.classList.toggle('hidden', m !== 'port' || portOpts.length > 0);
+				parentSel.classList.toggle('hidden', m === 'port');
+			};
+			modeSel.addEventListener('change', syncMode);
+			syncMode();
+
+			submitBtn.addEventListener('click', async () => {
+				errEl.classList.add('hidden');
+				const m = modeSel.value;
+				const label = labelInput.value.trim();
+				if (m === 'port') {
+					const port = (portOpts.length ? portSel.value : portCustomInput.value).trim();
+					if (!port) {
+						errEl.textContent = t('Select or enter a router port.');
+						errEl.classList.remove('hidden');
+						return;
+					}
+					submitBtn.disabled = true;
+					const res = await runConfigOp(() => callTopoSetPort(port, role, label), t('Saved.'));
+					submitBtn.disabled = false;
+					if (res && res.ok) {
+						cfgAddOpen[role] = false;
+						renderConfig();
+					}
+					else if (res && res.error) {
+						errEl.textContent = res.error;
+						errEl.classList.remove('hidden');
+					}
+					return;
+				}
+				const mac = (m === 'device' ? devSel.value : macInput.value).trim();
+				if (!topo.normMac(mac)) {
+					errEl.textContent = t('Enter a valid MAC address.');
+					errEl.classList.remove('hidden');
+					return;
+				}
+				submitBtn.disabled = true;
+				const res = await runConfigOp(() => callTopoSetNode(mac, role, label, parentSel.value), t('Saved.'));
+				submitBtn.disabled = false;
+				if (res && res.ok) {
+					cfgAddOpen[role] = false;
+					renderConfig();
+				}
+				else if (res && res.error) {
+					errEl.textContent = res.error;
+					errEl.classList.remove('hidden');
+				}
+			});
+
+			addForm = h('div', { class: 'nt-cfg-add-form' }, [
+				h('div', { class: 'nt-cfg-add-grid' }, [modeSel, devSel, macInput, portSel, portCustomInput, labelInput, parentSel]),
+				h('div', { class: 'nt-cfg-row-actions' }, [errEl, submitBtn])
+			]);
+		}
+
+		return h('section', { class: 'cbi-section nt-section' }, [
+			h('div', { class: 'nt-section-head' }, [
+				h('h3', null, [
+					h('span', { class: 'nt-ico nt-topo-ico-sm', style: '--c:' + (isAp ? 'var(--nt-blue)' : 'var(--nt-accent)'), html: icon(isAp ? 'ap' : 'switch') }),
+					h('span', { text: title }),
+					h('span', { class: 'nt-count', text: String(totalCount) })
+				]),
+				toggleBtn
+			]),
+			h('div', { class: 'cbi-section-node nt-card nt-cfg-card' }, [
+				h('p', { class: 'nt-cfg-descr', text: descr }),
+				addForm,
+				body
+			])
+		]);
+	}
+
+	function renderOverridesCard() {
+		const entries = st.config.nodes.filter((n) => n.role === 'client');
+		const toggleBtn = h('button', {
+			type: 'button',
+			class: 'cbi-button nt-cfg-btn-sm',
+			html: icon(cfgAddOpen.client ? 'close' : 'plus') + '<span>' + topo.esc(cfgAddOpen.client ? t('Close') : t('Pin device')) + '</span>'
+		});
+		toggleBtn.addEventListener('click', () => {
+			cfgAddOpen.client = !cfgAddOpen.client;
+			renderConfig();
+		});
+
+		const body = h('div', { class: 'nt-cfg-list' });
+		if (!entries.length) {
+			body.appendChild(h('p', { class: 'nt-cfg-empty', text: t('No pinned device overrides yet. Use this to keep a wired device off the single-AP fallback or assign it to a specific AP or switch.') }));
+		}
+		else {
+			entries.forEach((entry) => {
+				const live = findLiveDevice(entry.mac);
+				const labelInput = h('input', { type: 'text', class: 'cbi-input-text nt-cfg-input', maxlength: '48', placeholder: (live && live.hostname) || t('Label (optional)') });
+				labelInput.value = entry.label;
+				const parentSel = buildSelect(parentOptions(entry.mac, true), entry.parent, { class: 'cbi-input-select nt-cfg-select', 'aria-label': t('Connected to') });
+				const saveBtn = h('button', { type: 'button', class: 'cbi-button cbi-button-apply nt-cfg-btn-sm', text: t('Save') });
+				const delBtn = h('button', { type: 'button', class: 'cbi-button nt-cfg-btn-sm nt-cfg-btn-danger', 'aria-label': t('Remove'), title: t('Remove'), html: icon('trash') });
+				saveBtn.addEventListener('click', async () => {
+					saveBtn.disabled = true;
+					await runConfigOp(() => callTopoSetNode(entry.mac, 'client', labelInput.value.trim(), parentSel.value), t('Saved.'));
+					saveBtn.disabled = false;
+				});
+				delBtn.addEventListener('click', async () => {
+					delBtn.disabled = true;
+					await runConfigOp(() => callTopoDeleteNode(entry.mac), t('Removed.'));
+				});
+				body.appendChild(h('div', { class: 'nt-cfg-row' }, [
+					h('div', { class: 'nt-cfg-row-id' }, [
+						h('span', { class: 'nt-tag nt-tag-pin', text: t('Pinned') }),
+						h('span', { class: 'nt-mono nt-cfg-meta', text: [entry.mac.toUpperCase(), live && live.hostname || ''].filter(Boolean).join(' · ') })
+					]),
+					h('div', { class: 'nt-cfg-row-fields' }, [labelInput, parentSel]),
+					h('div', { class: 'nt-cfg-row-actions' }, [saveBtn, delBtn])
+				]));
+			});
+		}
+
+		let addForm = null;
+		if (cfgAddOpen.client) {
+			const pickOpts = discoveredPickerOptions(null, true);
+			const devSel = buildSelect(
+				pickOpts.length ? pickOpts : [{ value: '', label: t('No unconfigured devices available') }],
+				pickOpts.length ? pickOpts[0].value : '',
+				{ class: 'cbi-input-select nt-cfg-select', 'aria-label': t('Device') }
+			);
+			const labelInput = h('input', { type: 'text', class: 'cbi-input-text nt-cfg-input', maxlength: '48', placeholder: t('Label (optional)') });
+			const parentSel = buildSelect(parentOptions(null, true), '', { class: 'cbi-input-select nt-cfg-select', 'aria-label': t('Connected to') });
+			const submitBtn = h('button', { type: 'button', class: 'cbi-button cbi-button-apply nt-cfg-btn-sm', text: t('Pin device') });
+			const errEl = h('span', { class: 'nt-cfg-inline-err hidden', role: 'alert' });
+			submitBtn.addEventListener('click', async () => {
+				errEl.classList.add('hidden');
+				const mac = devSel.value.trim();
+				if (!topo.normMac(mac)) {
+					errEl.textContent = t('Select a discovered device first.');
+					errEl.classList.remove('hidden');
+					return;
+				}
+				submitBtn.disabled = true;
+				const res = await runConfigOp(() => callTopoSetNode(mac, 'client', labelInput.value.trim(), parentSel.value), t('Saved.'));
+				submitBtn.disabled = false;
+				if (res && res.ok) {
+					cfgAddOpen.client = false;
+					renderConfig();
+				}
+				else if (res && res.error) {
+					errEl.textContent = res.error;
+					errEl.classList.remove('hidden');
+				}
+			});
+			addForm = h('div', { class: 'nt-cfg-add-form' }, [
+				h('div', { class: 'nt-cfg-add-grid' }, [devSel, labelInput, parentSel]),
+				h('div', { class: 'nt-cfg-row-actions' }, [errEl, submitBtn])
+			]);
+		}
+
+		return h('section', { class: 'cbi-section nt-section' }, [
+			h('div', { class: 'nt-section-head' }, [
+				h('h3', null, [
+					h('span', { text: t('Device Overrides') }),
+					h('span', { class: 'nt-count', text: String(entries.length) })
+				]),
+				toggleBtn
+			]),
+			h('div', { class: 'cbi-section-node nt-card nt-cfg-card' }, [addForm, body])
+		]);
+	}
+
+	function renderConfig() {
+		if (embedded) return;
+		configViewEl.innerHTML = '';
+		configViewEl.appendChild(cfgToastEl);
+
+		if (!st.configAvailable) {
+			configViewEl.appendChild(h('div', { class: 'cbi-section-node nt-card nt-cfg-card' }, [
+				h('p', { class: 'nt-cfg-empty', text: t('Topology configuration backend is unavailable. Reload rpcd or reinstall luci-app-network-topology.') })
+			]));
+			return;
+		}
+
+		const fallbackChk = h('input', { type: 'checkbox', class: 'nt-cfg-checkbox' });
+		fallbackChk.checked = !!st.config.settings.single_ap_fallback;
+		const offlineChk = h('input', { type: 'checkbox', class: 'nt-cfg-checkbox' });
+		offlineChk.checked = !!st.config.settings.show_offline;
+
+		const saveSettings = async () => {
+			fallbackChk.disabled = true;
+			offlineChk.disabled = true;
+			await runConfigOp(() => callTopoSetSettings(!!fallbackChk.checked, !!offlineChk.checked), t('Settings saved.'));
+			fallbackChk.disabled = false;
+			offlineChk.disabled = false;
+		};
+		fallbackChk.addEventListener('change', saveSettings);
+		offlineChk.addEventListener('change', saveSettings);
+
+		const settingsCard = h('section', { class: 'cbi-section nt-section' }, [
+			h('div', { class: 'nt-section-head' }, [
+				h('h3', { text: t('General Settings') })
+			]),
+			h('div', { class: 'cbi-section-node nt-card nt-cfg-card' }, [
+				h('label', { class: 'nt-cfg-toggle' }, [
+					fallbackChk,
+					h('span', { class: 'nt-cfg-toggle-text' }, [
+						h('span', { class: 'nt-cfg-toggle-title', text: t('Single-AP wireless fallback') }),
+						h('span', { class: 'nt-cfg-toggle-sub', text: t('When exactly one Access Point is configured, group unmatched devices (unassigned or sharing its port) under it. Devices on the router\'s own Wi-Fi or other wired ports stay separate.') })
+					])
+				]),
+				h('label', { class: 'nt-cfg-toggle' }, [
+					offlineChk,
+					h('span', { class: 'nt-cfg-toggle-text' }, [
+						h('span', { class: 'nt-cfg-toggle-title', text: t('Show offline configured nodes') }),
+						h('span', { class: 'nt-cfg-toggle-sub', text: t('Keep configured Access Points and Switches visible in the topology diagram while offline.') })
+					])
+				]),
+				h('p', { class: 'nt-cfg-foot', text: t('Saved to /etc/config/network-topology and preserved across sysupgrade.') })
+			])
+		]);
+
+		configViewEl.appendChild(settingsCard);
+		configViewEl.appendChild(renderInfraConfigCard(
+			'ap',
+			t('Access Points'),
+			t('Mark external APs by device MAC or dedicated router port. If an AP is the only device on its port, all other clients on that port group under it automatically.'),
+			t('No access points configured yet.'),
+			t('Add AP')
+		));
+		configViewEl.appendChild(renderInfraConfigCard(
+			'switch',
+			t('Switches'),
+			t('Mark managed switches by MAC, or unmanaged switches by router port (e.g. lan2), then attach APs or pinned clients to them.'),
+			t('No switches configured yet.'),
+			t('Add switch')
+		));
+		configViewEl.appendChild(renderOverridesCard());
+	}
+
+	function setActiveTab(tab) {
+		if (embedded) return;
+		const next = tab === 'configuration' ? 'configuration' : 'topology';
+		st.activeTab = next;
+		const onCfg = next === 'configuration';
+		tabBtnTopo.classList.toggle('is-active', !onCfg);
+		tabBtnTopo.setAttribute('aria-selected', !onCfg ? 'true' : 'false');
+		tabBtnCfg.classList.toggle('is-active', onCfg);
+		tabBtnCfg.setAttribute('aria-selected', onCfg ? 'true' : 'false');
+		topologyViewWrap.classList.toggle('hidden', onCfg);
+		configViewEl.classList.toggle('hidden', !onCfg);
+		if (onCfg) {
+			topoPanel.stopFlows();
+			renderConfig();
+		}
+		else {
+			paintTopology();
+			paintClients();
+			topoPanel.scheduleWires();
+		}
+	}
+
+	if (!embedded) {
+		tabBtnTopo.addEventListener('click', () => setActiveTab('topology'));
+		tabBtnCfg.addEventListener('click', () => setActiveTab('configuration'));
+		syncTabBadge();
 	}
 
 	paintTopology();
@@ -754,6 +1441,10 @@ function createController(initial, opts) {
 		if (destroyed) return;
 		destroyed = true;
 		if (usePoll) poll.remove(pollTick);
+		if (cfgToastTimer) {
+			if (typeof window.clearTimeout === 'function') window.clearTimeout(cfgToastTimer);
+			cfgToastTimer = null;
+		}
 		document.removeEventListener('visibilitychange', onVisibility);
 		if (tabPane) {
 			if (typeof tabPane.removeEventListener === 'function')
@@ -807,8 +1498,9 @@ function createController(initial, opts) {
 			const slow = await slowProm;
 			if (destroyed || (wasConnected && !root.isConnected)) { cleanup(); return; }
 			applySlowFields(slow);
+			syncTabBadge();
 			recomputeDevices();
-			paintClients();
+			if (st.editingMac == null) paintClients();
 		}
 
 		paintTopology();
@@ -864,8 +1556,9 @@ function createController(initial, opts) {
 			applyFastDevs(snap.allDevs, snap.allDevsAt);
 			if (snap.slow) {
 				applySlowFields(snap.slow);
+				syncTabBadge();
 				recomputeDevices();
-				paintClients();
+				if (st.editingMac == null) paintClients();
 			}
 			paintTopology();
 			if (snap.rateSample !== undefined && snap.rateGen === rateGen)
