@@ -43,17 +43,17 @@
     {
       "name": "luci-app-topologifi",
       "repo": "https://github.com/d1-m4ss/topologifi",
-      "version": "v1.3.0",
+      "version": "v1.3.1",
       "assets": {
         "x86_64": {
-          "file": "luci-app-topologifi-1.3.0-r1_x86_64.apk",
+          "file": "luci-app-topologifi-1.3.1-r1_x86_64.apk",
           "match": "luci-app-topologifi-[0-9.]+(?:-r[0-9]+)?_x86_64[.]apk",
-          "sha256": "8a052a74ff300d9b633fa47574402704268dc06443ecefde8dc7b0d0609c783c"
+          "sha256": "1e883c2eca001225cacc5208a0badda26f9000cf3b4c3b4c3bdea0774ffb06be"
         },
         "aarch64_cortex-a53": {
-          "file": "luci-app-topologifi-1.3.0-r1_aarch64_cortex-a53.apk",
+          "file": "luci-app-topologifi-1.3.1-r1_aarch64_cortex-a53.apk",
           "match": "luci-app-topologifi-[0-9.]+(?:-r[0-9]+)?_aarch64_cortex-a53[.]apk",
-          "sha256": "f6ac3d79a7e441f1634e875bc24a25603f75dbdf0e35584f2cbc9c2064f9627e"
+          "sha256": "50daedb79d982a01241af237ce4bee558f8d99236af0fe217f9dbee283d7090e"
         }
       }
     },
