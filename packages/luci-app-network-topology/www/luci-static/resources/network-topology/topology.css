@@ -886,8 +886,9 @@ body.dark .nt-topo-root {
 
 .nt-list-item {
 	display: flex;
-	align-items: center;
-	gap: 12px;
+	flex-direction: column;
+	align-items: stretch;
+	gap: 8px;
 	min-width: 0;
 	padding: 10px 8px;
 	border-radius: 10px;
@@ -899,11 +900,20 @@ body.dark .nt-topo-root {
 	.nt-list-item:nth-child(2) { border-top-color: transparent; }
 }
 .nt-list-item:hover { background: var(--nt-hover); }
+.nt-list-item.is-editing { background: var(--nt-muted); }
+.nt-list-row {
+	display: flex;
+	align-items: center;
+	gap: 12px;
+	min-width: 0;
+	width: 100%;
+}
 
 .nt-list-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; line-height: 1.35; }
 .nt-list-title { font-size: 13.5px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .nt-list-sub { color: var(--nt-text-2); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .nt-list-aside { flex: none; display: flex; flex-direction: column; align-items: flex-end; gap: 3px; text-align: right; color: var(--nt-text-2); font-size: 12px; }
+.nt-list-aside-top { display: inline-flex; align-items: center; gap: 6px; }
 
 .nt-kind { color: var(--nt-text-2); }
 .nt-kind::after { content: " · "; }
@@ -1032,4 +1042,251 @@ body.dark .nt-topo-root {
 @media (prefers-reduced-motion: reduce) {
 	.nt-topo-flows { display: none; }
 	.nt-card.nt-card-flash { animation: none; }
+}
+
+/* ── View-level tabs (Topology | Configuration) ── */
+.nt-view-tabs {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	margin: 10px 0 18px;
+	padding: 3px;
+	border: 1px solid var(--nt-border);
+	border-radius: 12px;
+	background: var(--nt-muted);
+}
+.nt-topo-root button.nt-view-tab-btn {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	height: 30px;
+	margin: 0;
+	padding: 0 14px;
+	border: 0;
+	border-radius: 9px;
+	background: transparent;
+	box-shadow: none;
+	color: var(--nt-text-2);
+	font-family: inherit;
+	font-size: 13px;
+	font-weight: 500;
+	line-height: 20px;
+	cursor: pointer;
+	transition: background-color 0.15s, color 0.15s, box-shadow 0.15s;
+}
+.nt-topo-root button.nt-view-tab-btn:hover {
+	color: var(--nt-text);
+	background: transparent;
+	box-shadow: none;
+}
+.nt-topo-root button.nt-view-tab-btn.is-active {
+	background: var(--nt-panel-bg);
+	color: var(--nt-text);
+	box-shadow: var(--nt-shadow-sm);
+}
+.nt-topo-root button.nt-view-tab-btn:focus-visible { outline: 2px solid var(--nt-ring); outline-offset: -2px; }
+.nt-view-tab-ico { display: inline-flex; width: 14px; height: 14px; flex: none; }
+.nt-view-tab-ico svg { width: 14px; height: 14px; }
+.nt-view-tab-count {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	min-width: 18px;
+	height: 18px;
+	padding: 0 5px;
+	border-radius: 999px;
+	background: var(--nt-accent-soft);
+	color: var(--nt-accent);
+	font-size: 11px;
+	font-weight: 600;
+}
+
+/* ── Configured AP / Switch badges ── */
+.nt-topo-infra-name {
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.nt-topo-infra-pill {
+	flex: none;
+	padding: 1px 6px;
+	border-radius: 999px;
+	background: var(--nt-accent-soft);
+	color: var(--nt-accent);
+	font-size: 10.5px;
+	font-weight: 500;
+	line-height: 1.4;
+	white-space: nowrap;
+}
+.nt-topo-infra-pill.is-ap { background: var(--nt-blue-soft); color: var(--nt-blue); }
+.nt-topo-switch-ico.is-ap { color: var(--nt-blue); }
+.nt-tag-ap { background: var(--nt-blue-soft); color: var(--nt-blue); }
+.nt-tag-switch { background: var(--nt-accent-soft); color: var(--nt-accent); }
+.nt-tag-pin { background: var(--nt-orange-soft); color: var(--nt-orange); }
+
+/* ── Inline quick-edit button & editor on Discovered Devices rows ── */
+.nt-topo-root button.nt-row-edit-btn {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 24px;
+	height: 24px;
+	margin: 0;
+	padding: 0;
+	border: 1px solid transparent;
+	border-radius: 7px;
+	background: transparent;
+	box-shadow: none;
+	color: var(--nt-text-3);
+	cursor: pointer;
+	transition: background-color 0.15s, color 0.15s, border-color 0.15s;
+}
+.nt-topo-root button.nt-row-edit-btn:hover,
+.nt-topo-root button.nt-row-edit-btn.is-active {
+	background: var(--nt-panel-bg);
+	border-color: var(--nt-border);
+	color: var(--nt-accent);
+	box-shadow: none;
+}
+.nt-topo-root button.nt-row-edit-btn:focus-visible { outline: 2px solid var(--nt-ring); }
+.nt-topo-root button.nt-row-edit-btn svg { width: 13px; height: 13px; }
+
+.nt-row-editor {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	padding: 10px 12px;
+	border: 1px solid var(--nt-border);
+	border-radius: 10px;
+	background: var(--nt-panel-bg);
+}
+.nt-row-editor-fields {
+	display: grid;
+	grid-template-columns: repeat(3, minmax(0, 1fr));
+	gap: 8px;
+}
+.nt-row-editor-actions {
+	display: flex;
+	align-items: center;
+	justify-content: flex-end;
+	gap: 8px;
+	flex-wrap: wrap;
+}
+
+/* ── Configuration tab cards & forms ── */
+.nt-cfg-card { display: flex; flex-direction: column; gap: 12px; }
+.nt-cfg-toast {
+	margin: 0 0 14px;
+	padding: 10px 14px;
+	border: 1px solid var(--nt-border);
+	border-radius: 10px;
+	background: var(--nt-panel-bg);
+	font-size: 13px;
+	font-weight: 500;
+}
+.nt-cfg-toast.is-ok {
+	border-color: color-mix(in srgb, var(--nt-green) 40%, var(--nt-border));
+	background: var(--nt-green-soft);
+	color: var(--nt-green);
+}
+.nt-cfg-toast.is-error {
+	border-color: color-mix(in srgb, var(--nt-red) 40%, var(--nt-border));
+	background: var(--nt-red-soft);
+	color: var(--nt-red);
+}
+.nt-cfg-descr { margin: 0; color: var(--nt-text-2); font-size: 13px; line-height: 1.45; }
+.nt-cfg-foot { margin: 4px 0 0; color: var(--nt-text-3); font-size: 12px; }
+.nt-cfg-empty { margin: 0; padding: 12px 0 4px; color: var(--nt-text-2); font-size: 13px; }
+
+.nt-cfg-toggle {
+	display: flex;
+	align-items: flex-start;
+	gap: 10px;
+	padding: 10px 12px;
+	border: 1px solid var(--nt-border);
+	border-radius: 10px;
+	background: var(--nt-muted);
+	cursor: pointer;
+}
+.nt-cfg-checkbox { margin: 3px 0 0; flex: none; }
+.nt-cfg-toggle-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.nt-cfg-toggle-title { color: var(--nt-text); font-size: 13.5px; font-weight: 500; }
+.nt-cfg-toggle-sub { color: var(--nt-text-2); font-size: 12px; line-height: 1.4; }
+
+.nt-cfg-list { display: flex; flex-direction: column; gap: 8px; }
+.nt-cfg-row {
+	display: grid;
+	grid-template-columns: minmax(180px, 1fr) minmax(240px, 1.5fr) auto;
+	align-items: center;
+	gap: 10px;
+	padding: 10px 12px;
+	border: 1px solid var(--nt-border);
+	border-radius: 10px;
+	background: var(--nt-muted);
+}
+.nt-cfg-row-id { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }
+.nt-cfg-meta { color: var(--nt-text-2); word-break: break-all; }
+.nt-cfg-row-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; min-width: 0; }
+.nt-cfg-row-fields:has(> :only-child) { grid-template-columns: minmax(0, 1fr); }
+.nt-cfg-row-actions { display: inline-flex; align-items: center; justify-content: flex-end; gap: 6px; flex-wrap: wrap; }
+
+.nt-cfg-add-form {
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+	padding: 12px;
+	border: 1px dashed var(--nt-border-strong);
+	border-radius: 10px;
+	background: var(--nt-elevated);
+}
+.nt-cfg-add-grid {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+	gap: 8px;
+}
+
+.nt-topo-root input.nt-cfg-input,
+.nt-topo-root select.nt-cfg-select {
+	width: 100%;
+	min-width: 0;
+	height: 32px;
+	margin: 0;
+	padding: 0 10px;
+	border: 1px solid var(--nt-border);
+	border-radius: 8px;
+	background: var(--input-bg, var(--nt-panel-bg));
+	color: var(--nt-text);
+	font-family: inherit;
+	font-size: 12.5px;
+	box-shadow: none;
+}
+.nt-topo-root input.nt-cfg-input.nt-mono { font-family: var(--nt-mono-font); font-size: 12px; }
+.nt-topo-root input.nt-cfg-input:focus,
+.nt-topo-root select.nt-cfg-select:focus {
+	outline: none;
+	border-color: var(--nt-ring);
+}
+
+.nt-topo-root button.nt-cfg-btn-sm {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	gap: 5px;
+	height: 30px;
+	min-height: 30px;
+	margin: 0;
+	padding: 0 11px;
+	font-size: 12px;
+	font-weight: 500;
+	white-space: nowrap;
+}
+.nt-topo-root button.nt-cfg-btn-sm svg { width: 13px; height: 13px; }
+.nt-topo-root button.nt-cfg-btn-danger { color: var(--nt-red); }
+.nt-cfg-inline-err { color: var(--nt-red); font-size: 12px; margin-right: auto; }
+
+@media (max-width: 760px) {
+	.nt-cfg-row { grid-template-columns: minmax(0, 1fr); align-items: stretch; }
+	.nt-row-editor-fields { grid-template-columns: minmax(0, 1fr); }
+	.nt-cfg-row-fields { grid-template-columns: minmax(0, 1fr); }
 }

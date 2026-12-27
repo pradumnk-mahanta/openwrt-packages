@@ -1,6 +1,6 @@
 {
 	"luci-app-network-topology": {
-		"description": "Network Topology Dashboard: read-only network topology and discovered client telemetry",
+		"description": "Network Topology Dashboard: network topology telemetry with isolated node/port configuration",
 		"read": {
 			"cgi-io": [ "exec" ],
 			"ubus": {
@@ -9,7 +9,7 @@
 				"network.device": [ "status" ],
 				"network.wireless": [ "status" ],
 				"iwinfo": [ "assoclist" ],
-				"luci.network_topology": [ "wired", "routes" ],
+				"luci.network_topology": [ "wired", "routes", "config" ],
 				"luci-rpc": [ "getDHCPLeases", "getNetworkDevices", "getHostHints", "getWirelessDevices" ],
 				"file": [ "list" ],
 				"uci": [ "get" ]
@@ -21,6 +21,11 @@
 				"/proc/[0-9]*/net/arp": [ "read" ]
 			},
 			"uci": [ "nlbwmon" ]
+		},
+		"write": {
+			"ubus": {
+				"luci.network_topology": [ "set_settings", "set_node", "delete_node", "set_port", "delete_port" ]
+			}
 		}
 	}
 }

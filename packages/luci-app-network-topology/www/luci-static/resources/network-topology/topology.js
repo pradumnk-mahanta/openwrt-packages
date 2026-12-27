@@ -1113,19 +1113,515 @@ function buildRadios(wireless, stations, devRates, devices, deviceRates, ownMacs
 	return Array.from(radioMap.values());
 }
 
-function buildWired(opts) {
-	const { devices, fdb, crowded, fdbAvailable, devs, ifs, wireless, switches, wlNames, ownMacs, allUplinks, skipIfaces, mode, gwMac, gateways, devRates, deviceRates } = opts;
+function normalizeConfig(raw) {
+	const src = obj(raw);
+	const settingsSrc = obj(src.settings);
+	const toBool = (v, fb) => (v == null ? fb : (v === true || v === 1 || v === '1' || v === 'true'));
+	const normRole = (v, allowClient) => {
+		const r = String(v || '').trim().toLowerCase();
+		if (r === 'ap' || r === 'switch') return r;
+		return allowClient && r === 'client' ? 'client' : null;
+	};
+	const normParent = (v) => {
+		const s = String(v || '').trim();
+		if (!s) return '';
+		const pm = /^port:([A-Za-z0-9_.-]{1,15})$/.exec(s);
+		if (pm && pm[1] !== '.' && pm[1] !== '..') return 'port:' + pm[1];
+		return normMac(s) || '';
+	};
+	const nodes = [];
+	const seenMac = new Set();
+	arr(src.nodes).forEach((n) => {
+		const o = obj(n);
+		const mac = normMac(o.mac);
+		const role = normRole(o.role, true);
+		if (!mac || !role || seenMac.has(mac)) return;
+		seenMac.add(mac);
+		const label = String(o.label || '').trim().slice(0, 48);
+		let parent = normParent(o.parent);
+		if (parent === mac) parent = '';
+		nodes.push({ mac, role, label, parent });
+	});
+	const ports = [];
+	const seenPort = new Set();
+	arr(src.ports).forEach((p) => {
+		const o = obj(p);
+		const port = typeof o.port === 'string' ? o.port.trim() : '';
+		const role = normRole(o.role, false);
+		if (!port || !/^[A-Za-z0-9_.-]{1,15}$/.test(port) || port === '.' || port === '..' || !role || seenPort.has(port)) return;
+		seenPort.add(port);
+		const label = String(o.label || '').trim().slice(0, 48);
+		ports.push({ port, role, label });
+	});
+	return {
+		settings: {
+			single_ap_fallback: toBool(settingsSrc.single_ap_fallback, false),
+			show_offline: toBool(settingsSrc.show_offline, true)
+		},
+		nodes,
+		ports
+	};
+}
+
+function availableLanPorts(ifs, devs, wireless, switches, allUplinks) {
+	devs = obj(devs);
+	switches = obj(switches);
+	const wlNames = wirelessNamesFrom(wireless);
 	const uplinkPorts = uplinkPortSet(allUplinks);
-	const wiredDevices = devices ? devices.filter((d) => d && !d.wifi && !d.gateway && !ownMacs.has(normMac(d.macaddr))) : null;
+	const conduits = new Set();
+	Object.keys(devs).forEach((n) => {
+		const c = obj(getOwn(devs, n)).conduit;
+		if (typeof c === 'string') conduits.add(c);
+	});
+	const switchDevs = new Set();
+	Object.keys(switches).forEach((k) => {
+		switchDevs.add(k);
+		const vm = VLAN_DEV.exec(k);
+		if (vm) switchDevs.add(vm[1]);
+		const sd = getOwn(devs, k);
+		if (sd && typeof sd.parent === 'string' && sd.parent) switchDevs.add(sd.parent);
+	});
+	const uplinkBridgeNames = new Set();
+	const uplinkVlanParents = new Set();
+	arr(allUplinks).forEach((u) => {
+		if (!u || (!u.defaultRoute && !u.isWan)) return;
+		[u.port, u.dev, u.l3dev].forEach((name) => {
+			if (typeof name !== 'string' || !name) return;
+			const d = getOwn(devs, name);
+			if (isBridgeDev(d)) uplinkBridgeNames.add(name);
+			const vm = VLAN_DEV.exec(name);
+			if (vm) {
+				if (isBridgeDev(getOwn(devs, vm[1]))) uplinkBridgeNames.add(vm[1]);
+				else uplinkVlanParents.add(vm[1]);
+			}
+			if (d && typeof d.parent === 'string' && d.parent) {
+				if (isBridgeDev(getOwn(devs, d.parent))) uplinkBridgeNames.add(d.parent);
+				else uplinkVlanParents.add(d.parent);
+			}
+		});
+	});
+	const lanBridgeMembers = new Set();
+	Object.keys(devs).forEach((n) => {
+		if (uplinkBridgeNames.has(n)) return;
+		const d = getOwn(devs, n);
+		if (isBridgeDev(d)) {
+			d['bridge-members'].forEach((m) => {
+				if (typeof m === 'string' && !isWirelessDev(m, getOwn(devs, m), wlNames)) lanBridgeMembers.add(m);
+			});
+		}
+	});
+	const out = new Set();
+	Object.keys(devs).forEach((n) => {
+		const d = obj(getOwn(devs, n));
+		if (typeof d.parent === 'string' || conduits.has(n) || uplinkPorts.has(n) || switchDevs.has(n)) return;
+		if (uplinkVlanParents.has(n) && !lanBridgeMembers.has(n)) return;
+		if (isWirelessDev(n, d, wlNames)) return;
+		const isPort = d.devtype === 'dsa' || (d.devtype === 'ethernet' && arr(d['link-supported']).length > 0) || lanBridgeMembers.has(n);
+		if (isPort) out.add(n);
+	});
+	lanBridgeMembers.forEach((m) => {
+		if (!uplinkPorts.has(m) && !switchDevs.has(m) && !conduits.has(m)) out.add(m);
+	});
+	return Array.from(out).sort(naturalCmp);
+}
+
+function wouldCycleInfra(parentMap, id, candidate) {
+	const visited = new Set([id]);
+	let cur = candidate;
+	while (cur) {
+		if (visited.has(cur)) return true;
+		visited.add(cur);
+		cur = parentMap.get(cur) || null;
+	}
+	return false;
+}
+
+function buildInfra(opts) {
+	const { config, devices, fdb, crowded, fdbAvailable, devs, ifs, wireless, switches, wlNames, ownMacs, allUplinks, gwMac, gateways, devRates, deviceRates } = opts;
+	const cfg = normalizeConfig(config);
+	const infraMap = new Map();
+	const cfgNodes = new Map();
+	const infraMacs = new Set();
+	const claimedMacs = new Set();
+	const deviceAssignments = Object.create(null);
+
+	cfg.nodes.forEach((n) => {
+		cfgNodes.set(n.mac, n);
+		if (n.role === 'ap' || n.role === 'switch') {
+			const id = 'node:' + n.mac;
+			infraMacs.add(n.mac);
+			infraMap.set(id, {
+				id,
+				kind: 'node',
+				role: n.role,
+				mac: n.mac,
+				port: null,
+				label: n.label,
+				explicitParent: n.parent,
+				livePort: null,
+				uplinkPort: null,
+				linkSource: 'config',
+				parentId: null,
+				online: false,
+				ip: '',
+				speed: null,
+				rate: null,
+				directDevices: [],
+				children: [],
+				totalClients: 0,
+				allDevices: []
+			});
+		}
+	});
+
+	cfg.ports.forEach((p) => {
+		const id = 'port:' + p.port;
+		const pd = getOwn(devs, p.port);
+		infraMap.set(id, {
+			id,
+			kind: 'port',
+			role: p.role,
+			mac: null,
+			port: p.port,
+			label: p.label || p.port,
+			explicitParent: '',
+			livePort: p.port,
+			uplinkPort: p.port,
+			linkSource: 'config',
+			parentId: null,
+			online: !!(pd && pd.carrier === true),
+			ip: '',
+			speed: pd ? parseSpeed(pd.speed) : null,
+			rate: null,
+			directDevices: [],
+			children: [],
+			totalClients: 0,
+			allDevices: []
+		});
+	});
+
+	if (!infraMap.size) {
+		return { infra: [], infraMacs, claimedMacs, deviceAssignments, config: cfg };
+	}
+
+	const uplinkPorts = uplinkPortSet(allUplinks);
+	const fdbByMac = fdbAvailable
+		? new Map(
+			resolveWiredFdb({ fdb, crowded, devs, ifs, wireless, switches, ownMacs, uplinks: allUplinks, gwMac, gateways, devices }, true)
+				.map((x) => [x.mac, x.port])
+		)
+		: new Map();
+	const devByMac = new Map();
+	arr(devices).forEach((d) => {
+		const m = normMac(d && d.macaddr);
+		if (m && !devByMac.has(m)) devByMac.set(m, d);
+	});
+
+	// 1. Hydrate live status & port onto each configured AP / switch
+	infraMap.forEach((node) => {
+		if (node.kind === 'node') {
+			const live = devByMac.get(node.mac) || null;
+			const rawPort = fdbByMac.get(node.mac) || (live && live.port) || null;
+			const validPort = rawPort && !isWirelessDev(rawPort, getOwn(devs, rawPort), wlNames) && !uplinkPorts.has(rawPort) ? rawPort : null;
+			node.livePort = validPort;
+			node.online = !!(validPort || (live && (live.active || live.lease)));
+			node.ip = live ? (live.ipaddr || live.ip6addr || '') : '';
+			if (!node.label) {
+				node.label = (live && cleanHostname(live.hostname)) || node.mac.toUpperCase();
+			}
+			if (validPort) {
+				const pd = getOwn(devs, validPort);
+				node.speed = pd ? parseSpeed(pd.speed) : null;
+			}
+		}
+		else {
+			const pd = getOwn(devs, node.port);
+			const anyOnPort = Array.from(fdbByMac.values()).some((p) => p === node.port);
+			node.online = !!(node.online || anyOnPort);
+			node.speed = pd ? parseSpeed(pd.speed) : null;
+		}
+	});
+
+	// 2. Resolve parent relationships among infra nodes (cycle-safe)
+	const parentMap = new Map();
+	const resolveInfraTarget = (ref) => {
+		if (!ref) return null;
+		if (ref.startsWith('port:')) return infraMap.has(ref) ? ref : null;
+		const nid = 'node:' + ref;
+		return infraMap.has(nid) ? nid : null;
+	};
+
+	const switchesByPort = new Map();
+	const apsByPort = new Map();
+	infraMap.forEach((node) => {
+		if (node.kind !== 'node' || !node.livePort) return;
+		const map = node.role === 'switch' ? switchesByPort : apsByPort;
+		let list = map.get(node.livePort);
+		if (!list) map.set(node.livePort, list = []);
+		list.push(node);
+	});
+
+	infraMap.forEach((node) => {
+		let pId = null;
+		if (node.explicitParent) {
+			const target = resolveInfraTarget(node.explicitParent);
+			if (target && target !== node.id && !wouldCycleInfra(parentMap, node.id, target)) {
+				pId = target;
+				node.linkSource = 'manual';
+			}
+			else if (node.explicitParent.startsWith('port:')) {
+				node.uplinkPort = node.explicitParent.slice(5);
+				node.linkSource = 'manual';
+			}
+		}
+		else if (node.kind === 'node' && node.livePort) {
+			const portNode = infraMap.get('port:' + node.livePort);
+			const portSwitches = (switchesByPort.get(node.livePort) || []).filter((s) => s.id !== node.id);
+			if (portNode && portNode.id !== node.id && !wouldCycleInfra(parentMap, node.id, portNode.id)) {
+				pId = portNode.id;
+				node.linkSource = 'port';
+			}
+			else if (portSwitches.length === 1 && !wouldCycleInfra(parentMap, node.id, portSwitches[0].id)) {
+				pId = portSwitches[0].id;
+				node.linkSource = 'port';
+			}
+			else {
+				node.uplinkPort = node.livePort;
+				node.linkSource = 'fdb';
+			}
+		}
+		node.parentId = pId;
+		if (pId) parentMap.set(node.id, pId);
+		if (!node.uplinkPort && node.livePort) node.uplinkPort = node.livePort;
+	});
+
+	// Propagate effective uplink port down through manual parent chains for sole-AP fallback matching
+	const effectivePort = (node) => {
+		const seen = new Set();
+		let cur = node;
+		while (cur && !seen.has(cur.id)) {
+			seen.add(cur.id);
+			if (cur.livePort) return cur.livePort;
+			if (cur.uplinkPort) return cur.uplinkPort;
+			cur = cur.parentId ? infraMap.get(cur.parentId) : null;
+		}
+		return null;
+	};
+
+	const dedicatedApByPort = new Map();
+	const switchByPort = new Map();
+	infraMap.forEach((node) => {
+		if (node.kind === 'port') {
+			if (node.role === 'ap') dedicatedApByPort.set(node.port, node.id);
+			else switchByPort.set(node.port, node.id);
+		}
+	});
+	switchesByPort.forEach((list, port) => {
+		if (!switchByPort.has(port) && !dedicatedApByPort.has(port) && list.length === 1)
+			switchByPort.set(port, list[0].id);
+	});
+	apsByPort.forEach((list, port) => {
+		if (!infraMap.has('port:' + port) && !switchByPort.has(port) && list.length === 1)
+			dedicatedApByPort.set(port, list[0].id);
+	});
+
+	const allAps = Array.from(infraMap.values()).filter((n) => n.role === 'ap');
+	const soleAp = cfg.settings.single_ap_fallback && allAps.length === 1 ? allAps[0] : null;
+	const soleApPort = soleAp ? effectivePort(soleAp) : null;
+
+	const isSameOrAncestor = (nodeId, targetId) => {
+		const seen = new Set();
+		let cur = nodeId;
+		while (cur && !seen.has(cur)) {
+			if (cur === targetId) return true;
+			seen.add(cur);
+			cur = parentMap.get(cur) || null;
+		}
+		return false;
+	};
+
+	// 3. Assign non-infra client devices
+	arr(devices).forEach((d) => {
+		if (!d || d.gateway) return;
+		const mac = normMac(d.macaddr);
+		if (!mac || ownMacs.has(mac) || infraMacs.has(mac)) return;
+		// Router's own Wi-Fi clients stay on the router radio/SSID branch
+		if (d.wifi) return;
+
+		const cNode = cfgNodes.get(mac) || null;
+		const rawPort = (typeof d.port === 'string' && d.port) ? d.port : (fdbByMac.get(mac) || null);
+		const port = rawPort && !isWirelessDev(rawPort, getOwn(devs, rawPort), wlNames) && !uplinkPorts.has(rawPort) ? rawPort : null;
+
+		let assignedId = null;
+		let source = null;
+		let viaPort = null;
+		let excludedFromFallback = false;
+
+		if (cNode && cNode.parent) {
+			const target = resolveInfraTarget(cNode.parent);
+			if (target) {
+				assignedId = target;
+				source = 'manual';
+			}
+			else if (cNode.parent.startsWith('port:')) {
+				excludedFromFallback = true;
+			}
+		}
+		else if (cNode && cNode.role === 'client') {
+			excludedFromFallback = true;
+		}
+
+		let tentativeSwitchId = null;
+		if (!assignedId && port) {
+			if (dedicatedApByPort.has(port)) {
+				assignedId = dedicatedApByPort.get(port);
+				source = 'inferred-port';
+				viaPort = port;
+			}
+			else if (switchByPort.has(port)) {
+				tentativeSwitchId = switchByPort.get(port);
+			}
+		}
+
+		if (!assignedId && soleAp && !excludedFromFallback) {
+			const onSharedPort = !soleApPort || !port || port === soleApPort;
+			const onSoleApSwitch = tentativeSwitchId && isSameOrAncestor(soleAp.id, tentativeSwitchId);
+			if (onSharedPort || onSoleApSwitch) {
+				assignedId = soleAp.id;
+				source = 'inferred-single-ap';
+				viaPort = port || soleApPort || null;
+			}
+		}
+
+		if (!assignedId && tentativeSwitchId) {
+			assignedId = tentativeSwitchId;
+			source = 'inferred-port';
+			viaPort = port;
+		}
+
+		if (assignedId) {
+			const owner = infraMap.get(assignedId);
+			if (owner) {
+				const sum = summarizeDevice(d, deviceRates, null);
+				sum.assignSource = source;
+				sum.viaPort = viaPort;
+				owner.directDevices.push(sum);
+				claimedMacs.add(mac);
+				deviceAssignments[mac] = {
+					nodeId: owner.id,
+					nodeLabel: owner.label,
+					role: owner.role,
+					source,
+					viaPort
+				};
+			}
+		}
+	});
+
+	// 4. Build tree, optionally prune offline empty nodes, and roll up counts
+	const rootIds = [];
+	infraMap.forEach((node) => { node.children = []; });
+	infraMap.forEach((node) => {
+		if (node.parentId && infraMap.has(node.parentId)) infraMap.get(node.parentId).children.push(node);
+		else rootIds.push(node.id);
+	});
+
+	const sortNodes = (list) => list.sort((a, b) =>
+		(a.role === 'switch' ? 0 : 1) - (b.role === 'switch' ? 0 : 1) ||
+		naturalCmp(a.label || a.id, b.label || b.id)
+	);
+
+	const finalize = (node, depth) => {
+		if (depth > 6) return null;
+		const kids = [];
+		sortNodes(node.children).forEach((ch) => {
+			const res = finalize(ch, depth + 1);
+			if (res) kids.push(res);
+		});
+		const allSet = new Map();
+		node.directDevices.forEach((d) => { if (d.macaddr) allSet.set(d.macaddr, d); });
+		kids.forEach((k) => {
+			k.allDevices.forEach((d) => { if (d.macaddr && !allSet.has(d.macaddr)) allSet.set(d.macaddr, d); });
+		});
+		const allDevices = Array.from(allSet.values());
+		const anyChildOnline = kids.some((k) => k.online || k.totalClients > 0);
+		if (!cfg.settings.show_offline && !node.online && node.directDevices.length === 0 && !anyChildOnline) {
+			return kids.length ? kids : null;
+		}
+		return {
+			id: node.id,
+			kind: node.kind,
+			role: node.role,
+			mac: node.mac,
+			port: node.livePort || node.uplinkPort || node.port || null,
+			label: node.label,
+			ip: node.ip,
+			online: !!(node.online || anyChildOnline),
+			linkSource: node.linkSource,
+			speed: node.speed,
+			rate: null,
+			directDevices: node.directDevices,
+			children: kids,
+			allDevices,
+			totalClients: allDevices.length
+		};
+	};
+
+	let roots = [];
+	const rootNodes = sortNodes(rootIds.map((id) => infraMap.get(id)).filter(Boolean));
+	rootNodes.forEach((rn) => {
+		const res = finalize(rn, 0);
+		if (Array.isArray(res)) res.forEach((promoted) => roots.push(promoted));
+		else if (res) roots.push(res);
+	});
+	roots = sortNodes(roots);
+
+	// Assign live port rate to a root infra node when it is the sole root claiming that physical port
+	const rootPortCounts = new Map();
+	roots.forEach((r) => {
+		if (r.port) rootPortCounts.set(r.port, (rootPortCounts.get(r.port) || 0) + 1);
+	});
+	roots.forEach((r) => {
+		if (r.port && rootPortCounts.get(r.port) === 1) {
+			const rr = devRates.get(r.port);
+			if (rr) r.rate = { down: rr.tx, up: rr.rx };
+		}
+	});
+
+	return { infra: roots, infraMacs, claimedMacs, deviceAssignments, config: cfg };
+}
+
+function buildWired(opts) {
+	const { devices, fdb, crowded, fdbAvailable, devs, ifs, wireless, switches, wlNames, ownMacs, allUplinks, skipIfaces, mode, gwMac, gateways, devRates, deviceRates, infraMacs, claimedMacs } = opts;
+	const uplinkPorts = uplinkPortSet(allUplinks);
+	const allWiredDevices = devices ? devices.filter((d) => d && !d.wifi && !d.gateway && !ownMacs.has(normMac(d.macaddr))) : null;
+	const wiredDevices = allWiredDevices
+		? allWiredDevices.filter((d) => {
+			const m = normMac(d.macaddr);
+			return (!infraMacs || !infraMacs.has(m)) && (!claimedMacs || !claimedMacs.has(m));
+		})
+		: null;
 	const portGroups = new Map();
 	const allPortMacs = new Set();
 	const filterByFdb = fdbAvailable && fdbCoversWiredLan(ifs, devs, wlNames, skipIfaces, mode);
 	const attachedWired = [];
-	if (fdbAvailable && wiredDevices) {
-		const fdbByMac = new Map(
+	const allAttachedMacs = [];
+	const fdbByMac = (fdbAvailable && allWiredDevices)
+		? new Map(
 			resolveWiredFdb({ fdb, crowded, devs, ifs, wireless, switches, ownMacs, uplinks: allUplinks, gwMac, gateways, devices }, true)
 				.map((x) => [x.mac, x.port])
-		);
+		)
+		: new Map();
+	if (fdbAvailable && allWiredDevices) {
+		allWiredDevices.forEach((d) => {
+			const mac = normMac(d.macaddr);
+			const port = (typeof d.port === 'string' && d.port) ? d.port : (mac ? (fdbByMac.get(mac) || null) : null);
+			if (typeof port !== 'string' || !port || isWirelessDev(port, getOwn(devs, port), wlNames)) return;
+			if (uplinkPorts.has(port)) return;
+			if (mac) allAttachedMacs.push(mac);
+		});
+	}
+	if (fdbAvailable && wiredDevices) {
 		wiredDevices.forEach((d) => {
 			const mac = normMac(d.macaddr);
 			const port = (typeof d.port === 'string' && d.port) ? d.port : (mac ? (fdbByMac.get(mac) || null) : null);
@@ -1180,7 +1676,9 @@ function buildWired(opts) {
 		wiredRate = wiredRate ? { down: wiredRate.down + r.tx, up: wiredRate.up + r.rx } : { down: r.tx, up: r.rx };
 	});
 	const matchedWired = wiredDevices ? (filterByFdb ? attachedWired : wiredDevices) : null;
-	const wiredMacs = matchedWired ? matchedWired.map((d) => normMac(d.macaddr)).filter(Boolean) : null;
+	const allWiredMacs = allWiredDevices
+		? (filterByFdb ? allAttachedMacs : allWiredDevices.map((d) => normMac(d.macaddr)).filter(Boolean))
+		: null;
 	const unassignedRaw = (wiredMode === 'ports' && matchedWired)
 		? matchedWired.filter((d) => !allPortMacs.has(normMac(d.macaddr)))
 		: [];
@@ -1191,7 +1689,7 @@ function buildWired(opts) {
 	return {
 		mode: wiredMode,
 		totalCount: matchedWired ? matchedWired.length : null,
-		macs: wiredMacs,
+		macs: allWiredMacs,
 		devices: wiredDeviceList,
 		unassignedCount: unassignedRaw.length,
 		unassignedDevices: unassignedRaw.map((d) => summarizeDevice(d, deviceRates, null)),
@@ -1290,13 +1788,21 @@ function build(input) {
 	};
 
 	const radios = buildRadios(wireless, stations, devRates, devices, deviceRates, ownMacs);
+	const infraOut = buildInfra({
+		config: input.config,
+		devices, fdb: input.fdb, crowded: input.crowded, fdbAvailable,
+		devs, ifs, wireless, switches, wlNames, ownMacs, allUplinks, gwMac, gateways, devRates, deviceRates
+	});
 	const wired = buildWired({
 		devices, fdb: input.fdb, crowded: input.crowded, fdbAvailable,
-		devs, ifs, wireless, switches, wlNames, ownMacs, allUplinks, skipIfaces, mode, gwMac, gateways, devRates, deviceRates
+		devs, ifs, wireless, switches, wlNames, ownMacs, allUplinks, skipIfaces, mode, gwMac, gateways, devRates, deviceRates,
+		infraMacs: infraOut.infraMacs,
+		claimedMacs: infraOut.claimedMacs
 	});
 	const networks = radios.length ? [] : buildNetworks(ifs, skipIfaces, skipDevs, devRates);
 	const wifiDevices = devices ? devices.filter((d) => d && d.wifi && !ownMacs.has(normMac(d.macaddr))).length : 0;
-	const totalDevices = devices ? wifiDevices + (wired.totalCount || 0) : null;
+	const totalDevices = devices ? wifiDevices + (wired.totalCount || 0) + infraOut.claimedMacs.size : null;
+	const lanPorts = availableLanPorts(ifs, devs, wireless, switches, allUplinks);
 
 	return {
 		mode,
@@ -1304,6 +1810,9 @@ function build(input) {
 		uplinks,
 		overflowUplinks,
 		radios,
+		infra: infraOut.infra,
+		deviceAssignments: infraOut.deviceAssignments,
+		lanPorts,
 		wired,
 		networks,
 		totalDevices
@@ -1319,6 +1828,8 @@ const topologyModel = {
 	deviceModel,
 	lineNat,
 	resolveFdbPorts,
+	normalizeConfig,
+	availableLanPorts,
 	updateRates,
 	build
 };
@@ -1774,14 +2285,43 @@ function syncRouterLogo(n) {
 	}
 }
 
+function infraStruct(list) {
+	return arr(list).map((x) => [
+		x.id, x.role, x.port || '',
+		x.directDevices.length > 0 ? 1 : 0,
+		infraStruct(x.children)
+	]);
+}
+
+function findInfraNode(list, id) {
+	for (let i = 0; i < arr(list).length; i++) {
+		const x = list[i];
+		if (x.id === id) return x;
+		const hit = findInfraNode(x.children, id);
+		if (hit) return hit;
+	}
+	return null;
+}
+
+function assignSourceLabel(source, viaPort) {
+	if (source === 'manual') return t('Pinned');
+	if (source === 'inferred-single-ap') return t('Sole AP');
+	if (source === 'inferred-port') return viaPort ? t('Via %s', viaPort) : t('Inferred');
+	return '';
+}
+
 function structKey(m) {
 	if (!m) return 'empty';
 	const w = obj(m.wired);
+	const infra = arr(m.infra);
+	const hideWired = infra.length > 0 && !w.totalCount && arr(w.ports).length === 0 && !w.unassignedCount;
 	return JSON.stringify([
 		m.mode,
 		arr(m.uplinks).map((u) => u.iface),
 		m.overflowUplinks || 0,
 		arr(m.radios).map((r) => [r.id, arr(r.ssids).map((s) => s.ifname || s.ssid)]),
+		infraStruct(infra),
+		hideWired ? 0 : 1,
 		w.mode,
 		w.mode === 'ports' ? arr(w.ports).map((p) => p.port) : arr(w.activePorts).map((p) => p.port),
 		w.mode === 'ports' && w.unassignedCount > 0 ? 1 : 0,
@@ -1962,7 +2502,7 @@ TopologyPanel.prototype.buildSkeleton = function (m) {
 		return;
 	}
 
-	const n = { extra: [], radios: [], wiredPorts: [], unassignedRow: null, activePortPills: [], networks: [] };
+	const n = { extra: [], radios: [], infra: [], infraRows: new Map(), wiredPorts: [], unassignedRow: null, activePortPills: [], networks: [] };
 	this._expandedSig = '';
 	this._expandedSourceEl = null;
 	this._expandedSourceBranch = null;
@@ -2113,6 +2653,119 @@ TopologyPanel.prototype.buildSkeleton = function (m) {
 		branches.appendChild(rn.el);
 	});
 
+	// Configured AP / Switch branches
+	const addInfraRows = (wrap, kids, rootEl, depth) => {
+		arr(kids).forEach((ch) => {
+			const isAp = ch.role === 'ap';
+			const rn = {
+				id: ch.id,
+				role: ch.role,
+				branchEl: rootEl,
+				isRoot: false,
+				name: h('span', { class: 'nt-topo-row-name' }),
+				badge: h('span', { class: 'nt-topo-infra-pill' + (isAp ? ' is-ap' : '') }),
+				meta: h('span', { class: 'nt-topo-speed hidden' }),
+				count: h('span', { class: 'nt-topo-count-btn' })
+			};
+			rn.el = h('button', {
+				type: 'button',
+				class: 'nt-topo-row nt-topo-infra-row' + (depth > 0 ? ' is-nested' : ''),
+				'aria-expanded': 'false',
+				style: depth > 0 ? ('padding-left:' + (8 + depth * 14) + 'px') : null
+			}, [
+				h('span', { class: 'nt-topo-row-main' }, [
+					h('span', { class: 'nt-topo-switch-ico' + (isAp ? ' is-ap' : ''), html: icon(isAp ? 'ap' : 'switch') }),
+					rn.name,
+					rn.badge,
+					rn.meta
+				]),
+				rn.count
+			]);
+			rn.el.addEventListener('click', () => {
+				const cur = this.model && findInfraNode(this.model.infra, ch.id);
+				if (!cur) return;
+				this.toggleExpanded(
+					{ key: 'infra:' + cur.id, kind: 'infra', id: cur.id },
+					{ type: 'infra', id: cur.id, label: cur.label, macs: cur.allDevices.map((d) => d.macaddr).filter(Boolean) }
+				);
+			});
+			n.infraRows.set(ch.id, rn);
+			wrap.appendChild(rn.el);
+			if (ch.children && ch.children.length) addInfraRows(wrap, ch.children, rootEl, depth + 1);
+		});
+	};
+
+	arr(m.infra).forEach((inf) => {
+		const isAp = inf.role === 'ap';
+		const titleEl = h('span', { class: 'nt-topo-infra-name' });
+		const roleBadge = h('span', { class: 'nt-topo-infra-pill' + (isAp ? ' is-ap' : '') });
+		const rateEl = h('span', { class: 'nt-topo-branch-rate nt-mono' });
+		const countEl = h('span', { class: 'nt-topo-count-btn' });
+		const subEl = h('span', { class: 'nt-topo-sub' });
+		const headEl = h('button', { type: 'button', class: 'nt-topo-branch-head nt-topo-infra-head', 'aria-expanded': 'false' }, [
+			h('span', { class: 'nt-topo-branch-title' }, [
+				h('span', { class: 'nt-ico nt-topo-ico-sm', style: '--c:' + (isAp ? COLORS.blue : COLORS.accent), html: icon(isAp ? 'ap' : 'switch') }),
+				titleEl,
+				roleBadge
+			]),
+			rateEl,
+			countEl,
+			subEl
+		]);
+		headEl.addEventListener('click', () => {
+			const cur = this.model && findInfraNode(this.model.infra, inf.id);
+			if (!cur) return;
+			this.toggleExpanded(
+				{ key: 'infra:' + cur.id, kind: 'infra', id: cur.id },
+				{ type: 'infra', id: cur.id, label: cur.label, macs: cur.allDevices.map((d) => d.macaddr).filter(Boolean) }
+			);
+		});
+
+		const rowsWrap = h('div', { class: 'nt-topo-rows' });
+		const branchEl = h('div', { class: 'nt-topo-node nt-topo-branch nt-topo-infra' + (isAp ? ' is-ap' : ' is-switch') }, [headEl, rowsWrap]);
+		let directRow = null;
+		if (inf.children && inf.children.length) {
+			addInfraRows(rowsWrap, inf.children, branchEl, 0);
+			if (inf.directDevices.length > 0) {
+				const dCount = h('span', { class: 'nt-topo-count-btn' });
+				const dEl = h('button', { type: 'button', class: 'nt-topo-row nt-topo-infra-direct', 'aria-expanded': 'false' }, [
+					h('span', { class: 'nt-topo-row-main' }, [
+						h('span', { class: 'nt-topo-row-name', text: t('Direct devices') })
+					]),
+					dCount
+				]);
+				dEl.addEventListener('click', () => {
+					const cur = this.model && findInfraNode(this.model.infra, inf.id);
+					if (!cur) return;
+					this.toggleExpanded(
+						{ key: 'infra-direct:' + cur.id, kind: 'infra-direct', id: cur.id },
+						{ type: 'infra', id: cur.id, label: cur.label + ' · ' + t('Direct'), macs: cur.directDevices.map((d) => d.macaddr).filter(Boolean) }
+					);
+				});
+				directRow = { el: dEl, count: dCount };
+				rowsWrap.appendChild(dEl);
+			}
+		}
+
+		const rec = {
+			id: inf.id,
+			role: inf.role,
+			el: branchEl,
+			head: headEl,
+			title: titleEl,
+			roleBadge,
+			rate: rateEl,
+			count: countEl,
+			sub: subEl,
+			directRow,
+			isRoot: true,
+			branchEl
+		};
+		n.infra.push(rec);
+		n.infraRows.set(inf.id, rec);
+		branches.appendChild(branchEl);
+	});
+
 	// Wired branch
 	n.wiredRate = h('span', { class: 'nt-topo-branch-rate nt-mono' });
 	n.wiredCount = h('span', { class: 'nt-topo-count-btn' });
@@ -2195,7 +2848,9 @@ TopologyPanel.prototype.buildSkeleton = function (m) {
 		wiredBody.appendChild(pills);
 	}
 	n.wired = h('div', { class: 'nt-topo-node nt-topo-branch nt-topo-wired' }, [n.wiredHead, wiredBody]);
-	branches.appendChild(n.wired);
+	const hideEmptyWired = arr(m.infra).length > 0 && !m.wired.totalCount && arr(m.wired.ports).length === 0 && !m.wired.unassignedCount;
+	n.wiredVisible = !hideEmptyWired;
+	if (!hideEmptyWired) branches.appendChild(n.wired);
 
 	// Extra logical networks when no wireless hardware exists
 	m.networks.forEach((net) => {
@@ -2340,6 +2995,42 @@ TopologyPanel.prototype.updateContent = function (m) {
 		ap.el.textContent = p.speed ? p.port + ' · ' + formatSpeed(p.speed) : p.port;
 	});
 
+	const paintInfraTree = (list) => {
+		arr(list).forEach((inf) => {
+			const rec = n.infraRows.get(inf.id);
+			if (!rec) return;
+			const isAp = inf.role === 'ap';
+			const sp = formatSpeed(inf.speed);
+			const cnt = inf.totalClients || 0;
+			if (rec.isRoot) {
+				rec.el.classList.toggle('is-off', !inf.online);
+				rec.title.textContent = inf.label;
+				rec.roleBadge.textContent = isAp ? t('AP') : t('Switch');
+				rec.rate.textContent = !inf.online ? t('Offline') : (inf.rate ? '↓ ' + fmtRate(inf.rate.down) : '');
+				rec.count.textContent = countText(cnt) + ' ›';
+				const metaBits = [
+					inf.port || null,
+					sp || null,
+					inf.ip || null,
+					!inf.online ? t('Offline') : null
+				].filter(Boolean);
+				rec.sub.textContent = metaBits.join(' · ');
+				if (rec.directRow) rec.directRow.count.textContent = countText(inf.directDevices.length) + ' ›';
+			}
+			else {
+				rec.el.classList.toggle('is-off', !inf.online);
+				rec.name.textContent = inf.label;
+				rec.badge.textContent = isAp ? t('AP') : t('Switch');
+				const meta = !inf.online ? t('Offline') : (inf.ip || (inf.port && inf.linkSource !== 'port' ? inf.port : ''));
+				rec.meta.textContent = meta;
+				rec.meta.classList.toggle('hidden', !meta);
+				rec.count.textContent = countText(cnt) + ' ›';
+			}
+			if (inf.children && inf.children.length) paintInfraTree(inf.children);
+		});
+	};
+	paintInfraTree(m.infra);
+
 	n.networks.forEach((nn) => {
 		const net = m.networks.find((x) => x.name === nn.name);
 		if (!net) return;
@@ -2456,6 +3147,27 @@ TopologyPanel.prototype.resolveExpanded = function () {
 			devices: devs
 		};
 	}
+	if (exp.kind === 'infra' || exp.kind === 'infra-direct') {
+		const inf = findInfraNode(m.infra, exp.id);
+		const rec = n.infraRows.get(exp.id);
+		if (!inf || !rec) return null;
+		const isDirect = exp.kind === 'infra-direct';
+		const sourceEl = isDirect && rec.directRow ? rec.directRow.el : (rec.isRoot ? rec.head : rec.el);
+		const devs = isDirect ? arr(inf.directDevices) : arr(inf.allDevices);
+		const isAp = inf.role === 'ap';
+		return {
+			key: exp.key,
+			sourceEl,
+			sourceBranch: rec.branchEl,
+			color: isAp ? COLORS.blue : COLORS.accent,
+			title: isDirect ? inf.label + ' · ' + t('Direct') : inf.label,
+			badge: isAp ? t('Access point') : t('Switch'),
+			badgeCls: 'nt-topo-infra-pill' + (isAp ? ' is-ap' : ''),
+			sub: [inf.port || null, inf.ip || null, !inf.online ? t('Offline') : null, countText(devs.length)].filter(Boolean).join(' · '),
+			showPort: false,
+			devices: devs
+		};
+	}
 	if (exp.kind === 'wired') {
 		const devs = arr(m.wired.devices);
 		return {
@@ -2510,6 +3222,7 @@ TopologyPanel.prototype.syncExpandedColumn = function (shouldScroll) {
 		info.key, info.title, info.badge, info.sub, info.showPort,
 		identified.map(({ d, id }) => [
 			d.macaddr, d.hostname, d.ipaddr, d.ip6addr, d.port,
+			d.assignSource || '', d.viaPort || '',
 			d.wifi && d.wifi.signal,
 			id.key, id.brand && id.brand.n, id.type, !!id.priv
 		])
@@ -2557,6 +3270,8 @@ TopologyPanel.prototype.syncExpandedColumn = function (shouldScroll) {
 				const avatar = this.renderAvatar ? this.renderAvatar(d, id, true) : defaultDeviceAvatar(d);
 				const metaBits = [];
 				if (info.showPort && d.port) metaBits.push(h('span', { class: 'nt-tag nt-mono', text: d.port }));
+				const srcLbl = assignSourceLabel(d.assignSource, d.viaPort);
+				if (srcLbl) metaBits.push(h('span', { class: 'nt-tag' + (d.assignSource === 'manual' ? ' nt-tag-pin' : ''), text: srcLbl }));
 				if (d.wifi && d.wifi.signal != null) metaBits.push(h('span', { class: 'nt-tag', text: d.wifi.signal + ' dBm' }));
 				if (id.priv) metaBits.push(h('span', { class: 'nt-tag', text: t('Private') }));
 				const rateEl = h('span', { class: 'nt-topo-client-rate nt-mono hidden' });
@@ -2634,8 +3349,15 @@ TopologyPanel.prototype.wireList = function () {
 		const bk = rad ? rad.bandKey : rn.bandKey;
 		out.push({ key: 'r:' + rn.id, from: n.router, to: rn.el, down: r.down, up: r.up, bps: r.down + r.up, color: getOwn(BAND_COLOR, bk) || COLORS.blue });
 	});
-	const wR = ratePair(m.wired.rate);
-	out.push({ key: 'w', from: n.router, to: n.wired, down: wR.down, up: wR.up, bps: wR.down + wR.up, color: COLORS.accent });
+	n.infra.forEach((rec) => {
+		const inf = arr(m.infra).find((x) => x.id === rec.id);
+		const r = ratePair(inf && inf.rate);
+		out.push({ key: 'i:' + rec.id, from: n.router, to: rec.el, down: r.down, up: r.up, bps: r.down + r.up, color: rec.role === 'ap' ? COLORS.blue : COLORS.accent });
+	});
+	if (n.wiredVisible !== false) {
+		const wR = ratePair(m.wired.rate);
+		out.push({ key: 'w', from: n.router, to: n.wired, down: wR.down, up: wR.up, bps: wR.down + wR.up, color: COLORS.accent });
+	}
 	n.networks.forEach((nn) => {
 		const net = m.networks.find((x) => x.name === nn.name);
 		const r = ratePair(net && net.rate);
@@ -3008,6 +3730,8 @@ return baseclass.extend({
 	fmt,
 	icon,
 	cleanHostname,
+	normMac,
+	assignSourceLabel,
 	wirelessSummary,
 	apInterfaces,
 	parseArp,
