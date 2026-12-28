@@ -162,6 +162,7 @@ function createController(initial, opts) {
 		allowlistOpen: false,
 		autoRefresh: true,
 		modalOpen: false,
+		active: opts.initialActive !== false,
 		loading: false,
 		data: (initial && initial.queryData) || null,
 		savedTags: (initial && initial.tagData && Array.isArray(initial.tagData.devices)) ? initial.tagData.devices : [],
@@ -1191,12 +1192,16 @@ function createController(initial, opts) {
 				destroy();
 				return Promise.resolve();
 			}
-			if (!state.autoRefresh || state.modalOpen || (typeof document !== 'undefined' && document.hidden)) {
+			if (!state.active || !state.autoRefresh || state.modalOpen || (typeof document !== 'undefined' && document.hidden)) {
 				return Promise.resolve();
 			}
 			return reload({ keepPage: true });
 		};
 		poll.add(pollFn, POLL_INTERVAL_S);
+	}
+
+	function setActive(val) {
+		state.active = Boolean(val);
 	}
 
 	renderAll();
@@ -1205,6 +1210,7 @@ function createController(initial, opts) {
 		root,
 		reload,
 		destroy,
+		setActive,
 		isDestroyed: () => state.destroyed,
 		getState: () => state
 	};
