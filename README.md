@@ -65,7 +65,7 @@ Install the packages you want individually. For example,
 - `luci-app-vantage-aps` — Vantage paired access point monitoring add-on (depends on `luci-app-vantage`)
 - `luci-app-vantage-traffic` — Vantage experimental per-device traffic add-on (depends on `luci-app-vantage`)
 - `luci-app-network-topology` — Interactive network topology and discovered devices dashboard for LuCI (with `luci-mod-dashboard` tab widget)
-- `luci-app-adblock-fast-dashboard` — Streaming in-memory DNS stats (`uloop` + `ubus` collector), device-tagged query logs, and custom device tags dashboard for `adblock-fast` (with `luci-mod-dashboard` Status cards)
+- `luci-app-adblock-fast-dashboard` — Streaming in-memory DNS stats (`uloop` + `ubus` collector), device-tagged query logs, and custom device tags embedded as the default `Dashboard` tab inside `luci-app-adblock-fast` (with `luci-mod-dashboard` Status cards)
 - `luci-app-vantage-tailscale` — Vantage read-only Tailscale status tile add-on (depends on `luci-app-vantage`)
 - `luci-theme-consola` — Consola UniFi-inspired theme and live dashboard
 - `pangolin-cli` — Pangolin CLI and site connector

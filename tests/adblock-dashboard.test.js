@@ -85,6 +85,34 @@ function createMockDom() {
 			if (k === 'class') return this.className;
 			return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null;
 		}
+		removeAttribute(k) {
+			delete this.attributes[k];
+			if (k === 'class') this.className = '';
+			if (k === 'hidden') this.hidden = false;
+		}
+		get firstChild() {
+			return this.children[0] || null;
+		}
+		get nextSibling() {
+			if (!this.parentNode) return null;
+			const idx = this.parentNode.children.indexOf(this);
+			return idx >= 0 ? (this.parentNode.children[idx + 1] || null) : null;
+		}
+		insertBefore(child, ref) {
+			if (!child) return child;
+			if (child.parentNode && child.parentNode !== this) child.parentNode.removeChild(child);
+			const existingIdx = this.children.indexOf(child);
+			if (existingIdx >= 0) this.children.splice(existingIdx, 1);
+			child.parentNode = this;
+			if (!ref) {
+				this.children.push(child);
+				return child;
+			}
+			const idx = this.children.indexOf(ref);
+			if (idx < 0) this.children.push(child);
+			else this.children.splice(idx, 0, child);
+			return child;
+		}
 		appendChild(child) {
 			if (!child) return child;
 			if (child.parentNode && child.parentNode !== this) child.parentNode.removeChild(child);
@@ -115,7 +143,7 @@ function createMockDom() {
 			(this._listeners[ev.type] || []).slice().forEach((fn) => fn(ev));
 		}
 		click() {
-			this.dispatchEvent({ type: 'click', target: this });
+			this.dispatchEvent({ type: 'click', target: this, preventDefault: () => {} });
 		}
 		querySelector(selector) {
 			return this.querySelectorAll(selector)[0] || null;
@@ -149,13 +177,23 @@ function createMockDom() {
 	docEl.appendChild(body);
 	body.appendChild(maincontent);
 
+	const storage = new Map();
+	const rafQueue = [];
+
 	const document = {
 		hidden: false,
 		documentElement: docEl,
 		head,
 		body,
 		createElement: (tag) => new MockElement(tag),
-		createTextNode: (text) => ({ nodeType: 3, textContent: String(text || ''), parentNode: null })
+		createTextNode: (text) => ({ nodeType: 3, textContent: String(text || ''), parentNode: null }),
+		querySelector: (sel) => {
+			if (sel === '#view > .cbi-page-actions') {
+				const viewEl = body.querySelector('#view');
+				return viewEl ? (viewEl.children.find((ch) => ch.classList && ch.classList.contains('cbi-page-actions')) || null) : null;
+			}
+			return body.querySelector(sel);
+		}
 	};
 
 	const window = {
@@ -163,10 +201,25 @@ function createMockDom() {
 		fetch: (url) => {
 			window.fetchCalls.push(url);
 			return Promise.resolve({ ok: true });
+		},
+		sessionStorage: {
+			getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+			setItem: (k, v) => { storage.set(String(k), String(v)); },
+			removeItem: (k) => { storage.delete(String(k)); }
 		}
 	};
 
-	return { document, window, head, body, maincontent };
+	return {
+		document,
+		window,
+		head,
+		body,
+		maincontent,
+		rafQueue,
+		flushRaf: () => {
+			while (rafQueue.length > 0) rafQueue.shift()();
+		}
+	};
 }
 
 function loadLuciModule(filePath, env, extra = {}) {
@@ -211,6 +264,7 @@ function loadLuciModule(filePath, env, extra = {}) {
 			if (!(name in requires)) throw new Error('Missing mock LuCI module: ' + name);
 			return requires[name];
 		},
+		requestAnimationFrame: extra.requestAnimationFrame || ((fn) => { env.rafQueue.push(fn); return env.rafQueue.length; }),
 		setTimeout: (fn) => { fn(); return 1; },
 		clearTimeout: () => {},
 		console,
@@ -245,12 +299,15 @@ test('package layout, LF line endings, metadata, ACL isolation, and security con
 	const modelPath = path.join(RES, 'adblock-dashboard', 'model.js');
 	const dashPath = path.join(RES, 'adblock-dashboard', 'dashboard.js');
 	const cssPath = path.join(RES, 'adblock-dashboard', 'dashboard.css');
-	const viewPath = path.join(RES, 'view', 'services', 'adblock-dashboard.js');
+	const viewPath = path.join(RES, 'view', 'services', 'adblock-fast-with-dashboard.js');
+	const legacyViewPath = path.join(RES, 'view', 'services', 'adblock-dashboard.js');
+	const contractScriptPath = path.join(ROOT, 'scripts', 'check-adblock-fast-contract.py');
 	const widgetPath = path.join(RES, 'view', 'dashboard', 'include', '35_adblock.js');
 	const iconAllowedPath = path.join(RES, 'view', 'dashboard', 'icons', 'adblock-allowed.svg');
 	const iconBlockedPath = path.join(RES, 'view', 'dashboard', 'icons', 'adblock-blocked.svg');
 
-	for (const f of [menuPath, aclPath, ucodePath, initPath, collectorPath, keepPath, postInstallPath, modelPath, dashPath, cssPath, viewPath, widgetPath, iconAllowedPath, iconBlockedPath]) {
+	assert.equal(fs.existsSync(legacyViewPath), false, 'removes unused standalone view file');
+	for (const f of [menuPath, aclPath, ucodePath, initPath, collectorPath, keepPath, postInstallPath, modelPath, dashPath, cssPath, viewPath, contractScriptPath, widgetPath, iconAllowedPath, iconBlockedPath]) {
 		const buf = fs.readFileSync(f);
 		assert.equal(buf.includes(13), false, `${path.basename(f)} must use LF line endings`);
 	}
@@ -258,12 +315,12 @@ test('package layout, LF line endings, metadata, ACL isolation, and security con
 	assert.match(fs.readFileSync(iconBlockedPath, 'utf8'), /^<svg /);
 
 	const menu = JSON.parse(fs.readFileSync(menuPath, 'utf8'));
-	assert.ok(menu['admin/services/adblock-dashboard'], 'registers admin/services/adblock-dashboard under Services');
-	assert.equal(menu['admin/services/adblock-dashboard'].title, 'Adblock Fast Dashboard');
-	assert.equal(menu['admin/services/adblock-dashboard'].order, undefined, 'omits order so it sorts immediately below AdBlock Fast');
-	assert.deepEqual(menu['admin/services/adblock-dashboard'].action, { type: 'view', path: 'services/adblock-dashboard' });
-	assert.deepEqual(menu['admin/services/adblock-dashboard'].depends, { acl: ['luci-app-adblock-fast-dashboard'] });
-	assert.equal(menu['admin/services/adblock-fast'], undefined, 'does not overwrite luci-app-adblock-fast');
+	assert.equal(menu['admin/services/adblock-dashboard'], undefined, 'removes standalone menu entry');
+	assert.equal(menu['admin/services/adblock-fast-dashboard'], undefined, 'removes duplicate Services menu entry');
+	assert.ok(menu['admin/services/adblock-fast'], 'overrides admin/services/adblock-fast route cleanly');
+	assert.equal(menu['admin/services/adblock-fast'].title, 'AdBlock Fast');
+	assert.deepEqual(menu['admin/services/adblock-fast'].action, { type: 'view', path: 'services/adblock-fast-with-dashboard' });
+	assert.deepEqual(menu['admin/services/adblock-fast'].depends, { acl: ['luci-app-adblock-fast'], uci: { 'adblock-fast': true } });
 
 	const acl = JSON.parse(fs.readFileSync(aclPath, 'utf8'));
 	const entry = acl['luci-app-adblock-fast-dashboard'];
@@ -347,8 +404,8 @@ test('package layout, LF line endings, metadata, ACL isolation, and security con
 	assert.match(collector, /const MAX_PAGE_SIZE = 50;/, 'collector enforces 50-row max page size');
 	assert.match(collector, /hide_noise:\s*true/, 'collector exposes hide_noise query arg defaulted to true');
 	assert.equal(pkg.local.arch, 'noarch');
-	assert.equal(pkg.local.revision, 10);
-	for (const dep of ['luci-base', 'rpcd-mod-ucode', 'ucode', 'ucode-mod-fs', 'ucode-mod-uci', 'ucode-mod-ubus', 'ucode-mod-uloop']) {
+	assert.equal(pkg.local.revision, 11);
+	for (const dep of ['luci-base', 'luci-app-adblock-fast', 'rpcd-mod-ucode', 'ucode', 'ucode-mod-fs', 'ucode-mod-uci', 'ucode-mod-ubus', 'ucode-mod-uloop']) {
 		assert.match(pkg.local.depends, new RegExp(`\\b${dep}\\b`));
 	}
 
@@ -490,15 +547,13 @@ test('dashboard view renders 4 status-only columns, scoped CSS, filters, paginat
 	};
 
 	const dash = loadLuciModule(path.join(RES, 'adblock-dashboard', 'dashboard.js'), env, { requires });
-	const viewSpec = loadLuciModule(path.join(RES, 'view', 'services', 'adblock-dashboard.js'), env, {
-		requires: Object.assign({ 'adblock-dashboard.dashboard': dash, view: { extend: (o) => o } }, requires)
-	});
 
-	const initial = await viewSpec.load();
+	const initial = await dash.fetchInitial();
 	assert.equal(env.window.fetchCalls.length, 1);
 	assert.match(env.window.fetchCalls[0], /adblock-dashboard\/dashboard\.css/);
 
-	const root = viewSpec.render(initial);
+	const ctrl = dash.createController(initial, { usePoll: true });
+	const root = ctrl.root;
 	assert.ok(root.classList.contains('abfd-root'));
 	assert.equal(env.head.querySelectorAll('link').length, 0, 'never injects stylesheet into <head>');
 	assert.ok(root.querySelector('link'), 'embeds scoped stylesheet inside root');
@@ -727,4 +782,242 @@ test('35_adblock luci-mod-dashboard include renders two Status cards using chart
 	assert.equal(legEl0.querySelectorAll('.abfd-kpi').length, 2);
 	const legEl1 = legacyWidget.render(legData);
 	assert.equal(legEl1, legEl0, 'legacy fallback retains DOM element across polls');
+});
+
+test('adblock-fast-with-dashboard wrapper injects default Dashboard tab, skips disabled state, persists tab across reloads, and pauses polling when hidden', async () => {
+	function makeUpstream(env, enabled) {
+		const tabClicks = [];
+		return {
+			tabClicks,
+			extend: (overrides) => {
+				const base = {
+					load: () => Promise.resolve([{ 'adblock-fast': { enabled } }]),
+					render: () => {
+						const root = env.document.createElement('div');
+						const status = env.document.createElement('div');
+						status.setAttribute('class', 'adbf-status');
+						root.appendChild(status);
+
+						if (!enabled) {
+							const disabledBox = env.document.createElement('div');
+							disabledBox.setAttribute('class', 'cbi-map');
+							disabledBox.textContent = 'Service is disabled.';
+							root.appendChild(disabledBox);
+							return Promise.resolve(root);
+						}
+
+						const cbiMap = env.document.createElement('div');
+						cbiMap.setAttribute('class', 'cbi-map');
+						const s1 = env.document.createElement('div');
+						s1.setAttribute('class', 'cbi-section');
+						const node = env.document.createElement('div');
+						node.setAttribute('class', 'cbi-section-node');
+						const tabmenu = env.document.createElement('ul');
+						tabmenu.setAttribute('class', 'cbi-tabmenu');
+						const group = env.document.createElement('div');
+
+						const defs = [
+							['tab_basic', 'Basic Configuration', true],
+							['tab_advanced', 'Advanced Configuration', false],
+							['tab_log', 'DNS Query Log', false]
+						];
+						for (const [id, label, active] of defs) {
+							const li = env.document.createElement('li');
+							li.setAttribute('class', active ? 'cbi-tab' : 'cbi-tab-disabled');
+							li.setAttribute('data-tab', id);
+							const a = env.document.createElement('a');
+							a.setAttribute('href', '#');
+							a.textContent = label;
+							a.addEventListener('click', (ev) => {
+								if (ev && typeof ev.preventDefault === 'function') ev.preventDefault();
+								if (!li.classList.contains('cbi-tab-disabled')) return;
+								tabClicks.push(id);
+								for (const other of tabmenu.querySelectorAll('li')) {
+									other.classList.remove('cbi-tab');
+									other.classList.add('cbi-tab-disabled');
+								}
+								li.classList.remove('cbi-tab-disabled');
+								li.classList.add('cbi-tab');
+								for (const p of group.children) {
+									p.setAttribute('data-tab-active', p.getAttribute('data-tab') === id ? 'true' : 'false');
+								}
+							});
+							li.appendChild(a);
+							tabmenu.appendChild(li);
+
+							const pane = env.document.createElement('div');
+							pane.setAttribute('data-tab', id);
+							pane.setAttribute('data-tab-title', label);
+							pane.setAttribute('data-tab-active', active ? 'true' : 'false');
+							group.appendChild(pane);
+						}
+
+						node.appendChild(tabmenu);
+						node.appendChild(group);
+						s1.appendChild(node);
+						cbiMap.appendChild(s1);
+						const s2 = env.document.createElement('div');
+						s2.setAttribute('class', 'cbi-section');
+						cbiMap.appendChild(s2);
+						root.appendChild(cbiMap);
+						return Promise.resolve(root);
+					}
+				};
+				return Object.assign({}, base, overrides, {
+					super: (key, args) => base[key].apply(base, args || [])
+				});
+			}
+		};
+	}
+
+	function makeDashMod(env, stats) {
+		const dashPolls = [];
+		const model = loadLuciModule(path.join(RES, 'adblock-dashboard', 'model.js'), env);
+		const queryPayload = {
+			summary: { total: 10, allowed: 7, blocked: 3, rewritten: 0, allowlisted: 0 },
+			top: { queries: [], blocked: [], rewritten: [], clients: [] },
+			devices: [],
+			tags: [],
+			allowlist: [],
+			meta: { installed: true, enabled: true, dns: 'dnsmasq.servers', logqueries: 'extra', source: 'collector', log_size: 131072, log_ok: true, truncated: false, updated_at: 1700000000, total_filtered: 0, page: 1, page_size: 50, total_pages: 1 },
+			rows: []
+		};
+		const requires = {
+			rpc: {
+				declare: (spec) => () => {
+					if (spec.method === 'query') {
+						stats.queryCalls++;
+						return Promise.resolve(queryPayload);
+					}
+					if (spec.method === 'tags') return Promise.resolve({ devices: [] });
+					return Promise.resolve({});
+				}
+			},
+			poll: {
+				add: (fn) => dashPolls.push({ fn, active: true }),
+				remove: (fn) => dashPolls.forEach((p) => { if (p.fn === fn) p.active = false; })
+			},
+			'adblock-dashboard.model': model
+		};
+		return {
+			dashMod: loadLuciModule(path.join(RES, 'adblock-dashboard', 'dashboard.js'), env, { requires }),
+			dashPolls
+		};
+	}
+
+	const wrapperPath = path.join(RES, 'view', 'services', 'adblock-fast-with-dashboard.js');
+
+	// 1. Disabled service: never calls L.require or fetchInitial, leaves disabled DOM untouched.
+	{
+		const env = createMockDom();
+		let requireCalls = 0;
+		const wrapper = loadLuciModule(wrapperPath, env, {
+			requires: { 'view.adblock-fast.overview': makeUpstream(env, false) },
+			LRequire: () => { requireCalls++; return Promise.reject(new Error('should not load')); }
+		});
+		const loaded = await wrapper.load();
+		assert.equal(requireCalls, 0);
+		assert.equal(loaded.dashAvailable, false);
+		const out = await wrapper.render(loaded);
+		assert.equal(out.querySelector('.cbi-tabmenu'), null);
+		assert.equal(out.querySelector('.abfd-embed-wrap'), null);
+		assert.match(out.textContent, /Service is disabled\./);
+	}
+
+	// 2. Enabled service: Dashboard is prepended first & active by default; tab switch pauses polling and persists.
+	{
+		const env = createMockDom();
+		const stats = { queryCalls: 0 };
+		const { dashMod, dashPolls } = makeDashMod(env, stats);
+		const wrapper = loadLuciModule(wrapperPath, env, {
+			requires: { 'view.adblock-fast.overview': makeUpstream(env, true) },
+			LRequire: (name) => (name === 'adblock-dashboard.dashboard' ? Promise.resolve(dashMod) : Promise.reject(new Error(name)))
+		});
+
+		const loaded = await wrapper.load();
+		assert.equal(loaded.dashAvailable, true);
+		assert.equal(stats.queryCalls, 1, 'preloads dashboard when Dashboard is the default tab');
+
+		const viewEl = env.document.createElement('div');
+		viewEl.setAttribute('id', 'view');
+		const out = await wrapper.render(loaded);
+		viewEl.appendChild(out);
+		const pageActions = env.document.createElement('div');
+		pageActions.setAttribute('class', 'cbi-page-actions');
+		viewEl.appendChild(pageActions);
+		env.maincontent.appendChild(viewEl);
+		env.flushRaf();
+
+		const cbiMap = out.querySelector('.cbi-map');
+		const tabmenu = cbiMap.querySelector('.cbi-tabmenu');
+		const tabLis = tabmenu.querySelectorAll('li');
+		assert.deepEqual(tabLis.map((li) => li.textContent), ['Dashboard', 'Basic Configuration', 'Advanced Configuration', 'DNS Query Log']);
+		assert.equal(tabLis[0].classList.contains('cbi-tab'), true);
+		assert.equal(tabLis[1].classList.contains('cbi-tab-disabled'), true);
+		assert.equal(cbiMap.classList.contains('abfd-dash-active'), true);
+		assert.equal(pageActions.classList.contains('abfd-page-actions-hidden'), true);
+		assert.equal(env.head.querySelectorAll('style').length, 0, 'keeps scoped embed style inside view root');
+		assert.equal(cbiMap.querySelector('.abfd-embed-wrap'), null, 'mounts dashboard outside .cbi-map');
+		const embedWrap = out.querySelector('.abfd-embed-wrap');
+		assert.ok(embedWrap && embedWrap.hidden === false);
+		assert.ok(embedWrap.querySelector('.abfd-root'));
+
+		// Poll runs while Dashboard is active.
+		await dashPolls[0].fn();
+		assert.equal(stats.queryCalls, 2);
+
+		// Switch to DNS Query Log: hides dashboard, restores footer, skips polling, persists tab.
+		tabLis[3].querySelector('a').click();
+		assert.equal(cbiMap.classList.contains('abfd-dash-active'), false);
+		assert.equal(pageActions.classList.contains('abfd-page-actions-hidden'), false);
+		assert.equal(embedWrap.hidden, true);
+		assert.equal(env.window.sessionStorage.getItem('abfd:adblock-fast:active-tab'), 'tab_log');
+		await dashPolls[0].fn();
+		assert.equal(stats.queryCalls, 2, 'skips background poll while another tab is active');
+
+		// Switch back to Dashboard: restores active state, reloads once, resumes polling.
+		tabLis[0].querySelector('a').click();
+		await Promise.resolve();
+		assert.equal(cbiMap.classList.contains('abfd-dash-active'), true);
+		assert.equal(pageActions.classList.contains('abfd-page-actions-hidden'), true);
+		assert.equal(embedWrap.hidden, false);
+		assert.equal(env.window.sessionStorage.getItem('abfd:adblock-fast:active-tab'), 'tab_abfd_dashboard');
+		assert.equal(stats.queryCalls, 3);
+		await dashPolls[0].fn();
+		assert.equal(stats.queryCalls, 4);
+
+		// 3. Reload after Save & Apply with saved tab = tab_log: skips preload, restores tab_log, lazy-loads on click.
+		env.window.sessionStorage.setItem('abfd:adblock-fast:active-tab', 'tab_log');
+		const stats2 = { queryCalls: 0 };
+		const dash2 = makeDashMod(env, stats2);
+		const upstream2 = makeUpstream(env, true);
+		const wrapper2 = loadLuciModule(wrapperPath, env, {
+			requires: { 'view.adblock-fast.overview': upstream2 },
+			LRequire: (name) => (name === 'adblock-dashboard.dashboard' ? Promise.resolve(dash2.dashMod) : Promise.reject(new Error(name)))
+		});
+		const loaded2 = await wrapper2.load();
+		assert.equal(stats2.queryCalls, 0, 'skips fetchInitial when restoring an upstream tab');
+		const out2 = await wrapper2.render(loaded2);
+		assert.deepEqual(upstream2.tabClicks, ['tab_log']);
+		assert.equal(out2.querySelector('.cbi-map').classList.contains('abfd-dash-active'), false);
+		assert.equal(out2.querySelector('.abfd-embed-wrap').hidden, true);
+		out2.querySelector('.cbi-tabmenu').querySelectorAll('li')[0].querySelector('a').click();
+		await new Promise((r) => setImmediate(r));
+		assert.equal(stats2.queryCalls, 1, 'lazy-loads dashboard on first click to Dashboard tab');
+		assert.ok(out2.querySelector('.abfd-embed-wrap').querySelector('.abfd-root'));
+	}
+
+	// 4. Graceful fallback when adblock-dashboard module cannot be loaded.
+	{
+		const env = createMockDom();
+		const wrapper = loadLuciModule(wrapperPath, env, {
+			requires: { 'view.adblock-fast.overview': makeUpstream(env, true) },
+			LRequire: () => Promise.reject(new Error('module unavailable'))
+		});
+		const loaded = await wrapper.load();
+		assert.equal(loaded.dashAvailable, false);
+		const out = await wrapper.render(loaded);
+		assert.equal(out.querySelector('.abfd-embed-wrap'), null);
+		assert.deepEqual(out.querySelector('.cbi-tabmenu').querySelectorAll('li').map((li) => li.textContent), ['Basic Configuration', 'Advanced Configuration', 'DNS Query Log']);
+	}
 });
