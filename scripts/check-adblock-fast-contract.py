@@ -33,6 +33,7 @@ OVERVIEW_CHECKS = (
     ("queries .cbi-tabmenu", r"\.cbi-tabmenu"),
     ("toggles extraSections for tab_log", r'getAttribute\s*\(\s*["\']data-tab["\']\s*\)\s*===\s*["\']tab_log["\']'),
     ("defines handleSaveApply", r"handleSaveApply\s*:\s*function\s*\("),
+    ("returns Promise.all([status.render(), m.render()]) array", r"Promise\.all\s*\(\s*\[\s*status\.render\s*\(\s*\)\s*,\s*m\.render\s*\(\s*\)\s*\]\s*\)"),
     ("returns nodes from render()", r"return\s+nodes\s*;"),
 )
 
