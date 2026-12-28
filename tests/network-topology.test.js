@@ -1372,3 +1372,109 @@ test('Configuration tab edits saved topology via RPC, updates visual tab immedia
 	embedCtrl.destroy();
 });
 
+test('TopologyPanel animates 5th column open, switch, and close with FLIP transforms and wire opacity sync', () => {
+	const env = createMockDom();
+	const topo = loadLuciModule(path.join(RES, 'network-topology', 'topology.js'), env);
+	const panel = new topo.TopologyPanel();
+	env.maincontent.appendChild(panel.el);
+
+	const model = topo.topologyModel.build({
+		board: { hostname: 'Core' },
+		ifs: [
+			{ interface: 'wan', up: true, proto: 'dhcp', device: 'eth0', l3_device: 'eth0', 'ipv4-address': [{ address: '203.0.113.2', mask: 24 }], 'ipv6-address': [], 'dns-server': [], route: [{ target: '0.0.0.0', mask: 0, nexthop: '203.0.113.1', metric: 0 }] },
+			{ interface: 'lan', up: true, proto: 'static', device: 'br-lan', l3_device: 'br-lan', 'ipv4-address': [{ address: '192.168.1.1', mask: 24 }], 'ipv6-address': [], 'dns-server': [], route: [] }
+		],
+		devs: {
+			eth0: { devtype: 'ethernet', carrier: true, speed: '1000F' },
+			'br-lan': { type: 'bridge', bridge: true, 'bridge-members': ['lan1', 'lan2'] },
+			lan1: { devtype: 'dsa', carrier: true, speed: '1000F' },
+			lan2: { devtype: 'dsa', carrier: true, speed: '1000F' }
+		},
+		devices: [
+			{ macaddr: 'aa:00:00:00:00:01', hostname: 'PC-1', ipaddr: '192.168.1.10', port: 'lan1', active: true },
+			{ macaddr: 'aa:00:00:00:00:02', hostname: 'PC-2', ipaddr: '192.168.1.20', port: 'lan2', active: true }
+		],
+		fdb: [
+			{ mac: 'aa:00:00:00:00:01', port: 'lan1', bridge: 'br-lan', seen: 1 },
+			{ mac: 'aa:00:00:00:00:02', port: 'lan2', bridge: 'br-lan', seen: 1 }
+		]
+	});
+
+	panel.render(model);
+	// Simulate 4-column resting rects (cols shift left by 80px when 5th column opens)
+	const setColLefts = (offset) => {
+		panel._baseCols.forEach((col, i) => {
+			const left = 100 + i * 160 - offset;
+			col._rect = { left, top: 0, width: 140, height: 100, right: left + 140, bottom: 100 };
+		});
+	};
+	setColLefts(0);
+	const drainRaf = (ts) => {
+		const entries = Array.from(env.rafCallbacks.entries());
+		entries.forEach(([id, fn]) => { env.rafCallbacks.delete(id); fn(ts); });
+	};
+	drainRaf(0);
+	assert.equal(panel._laidOut, true);
+
+	// Intercept classList.add('is-expanded') to simulate CSS reflow shifting base columns left
+	const origAdd = panel.stage.classList.add.bind(panel.stage.classList);
+	const origRemove = panel.stage.classList.remove.bind(panel.stage.classList);
+	panel.stage.classList.add = (...tokens) => {
+		origAdd(...tokens);
+		if (tokens.includes('is-expanded')) setColLefts(80);
+	};
+	panel.stage.classList.remove = (...tokens) => {
+		origRemove(...tokens);
+		if (tokens.includes('is-expanded')) setColLefts(0);
+	};
+
+	// 1. Open lan1: starts inverted at +80px on base cols, +28px & opacity 0 on colDevices
+	panel.nodes.wiredPorts[0].el.click();
+	assert.equal(panel.stage.classList.contains('is-animating'), true);
+	assert.equal(panel._baseCols[0].style.getPropertyValue('transform'), 'translateX(80.00px)');
+	assert.equal(panel.colDevices.style.getPropertyValue('transform'), 'translateX(28.00px)');
+	assert.equal(panel._deviceWireOpacity, 0);
+
+	// Mid-frame moves smoothly inward
+	drainRaf(100);
+	drainRaf(250);
+	assert.ok(panel._deviceWireOpacity > 0 && panel._deviceWireOpacity < 1);
+
+	// End frame clears inline styles and settles wire opacity to 1
+	drainRaf(450);
+	assert.equal(panel.stage.classList.contains('is-animating'), false);
+	assert.equal(panel._baseCols[0].style.getPropertyValue('transform'), '');
+	assert.equal(panel.colDevices.style.getPropertyValue('opacity'), '');
+	assert.equal(panel._deviceWireOpacity, 1);
+
+	// 2. Switch to lan2: runs 14px micro-slide
+	panel.nodes.wiredPorts[1].el.click();
+	assert.equal(panel.stage.classList.contains('is-animating'), true);
+	assert.equal(panel.colDevices.style.getPropertyValue('transform'), 'translateX(14.00px)');
+	drainRaf(500);
+	drainRaf(800);
+	assert.equal(panel.stage.classList.contains('is-animating'), false);
+
+	// 3. Close lan2: fades out first while keeping .is-expanded, then collapses & FLIPs base cols back
+	panel.nodes.wiredPorts[1].el.click();
+	assert.equal(panel.stage.classList.contains('is-expanded'), true, 'keeps column visible during exit slide');
+	assert.equal(panel._closing, true);
+	drainRaf(900);
+	drainRaf(1150); // finishes exit fade, starts FLIP-back (-80px -> 0)
+	assert.equal(panel.stage.classList.contains('is-expanded'), false);
+	assert.equal(panel.colDevices.classList.contains('hidden'), true);
+	assert.equal(panel._baseCols[0].style.getPropertyValue('transform'), 'translateX(-80.00px)');
+	drainRaf(1200);
+	drainRaf(1550); // finishes FLIP-back
+	assert.equal(panel.stage.classList.contains('is-animating'), false);
+	assert.equal(panel._baseCols[0].style.getPropertyValue('transform'), '');
+
+	// 4. Destroy mid-animation cancels rAF and cleans up styles
+	panel.nodes.wiredPorts[0].el.click();
+	assert.ok(panel._expandAnimRaf !== 0);
+	panel.destroy();
+	assert.equal(panel._expandAnimRaf, 0);
+	assert.equal(panel.stage.classList.contains('is-animating'), false);
+});
+
+

@@ -269,6 +269,7 @@ body.dark .nt-topo-root {
 	padding: 4px 2px;
 }
 .nt-topo-stage.is-expanded { min-width: 1020px; }
+.nt-topo-stage.is-animating { overflow-x: clip; }
 .nt-topo-wires {
 	position: absolute;
 	inset: 0;
