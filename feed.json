@@ -120,60 +120,60 @@
     {
       "name": "luci-theme-vantage",
       "repo": "https://github.com/anothaDev/luci-theme-vantage",
-      "version": "v1.5.0",
+      "version": "v1.5.1",
       "assets": {
         "noarch": {
-          "file": "luci-theme-vantage-1.5.0-r1.apk",
+          "file": "luci-theme-vantage-1.5.1-r1.apk",
           "match": "luci-theme-vantage-[0-9.]+(?:-r[0-9]+)?[.]apk",
-          "sha256": "b04f98b6d9e4ab530955cb972f4afe869095f7c9e3be60c84e90d3c2125cfb7c"
+          "sha256": "4c0479302e2780f5b0cb8211f60c00951875e6fdc7c45bf75d65c3b6d8894d77"
         }
       }
     },
     {
       "name": "luci-app-vantage",
       "repo": "https://github.com/anothaDev/luci-theme-vantage",
-      "version": "v1.5.0",
+      "version": "v1.5.1",
       "assets": {
         "noarch": {
-          "file": "luci-app-vantage-1.5.0-r1.apk",
+          "file": "luci-app-vantage-1.5.1-r1.apk",
           "match": "luci-app-vantage-[0-9.]+(?:-r[0-9]+)?[.]apk",
-          "sha256": "0291d3c35269decc4ababdbbcc255f660f4e61ee04dd7e5b9fc378700ea2cd9d"
+          "sha256": "6f0b9f2b8825a5309c9061aba9cfadc7a739fb99e0ffbc66cfcd108a9f157e53"
         }
       }
     },
     {
       "name": "luci-app-vantage-aps",
       "repo": "https://github.com/anothaDev/luci-theme-vantage",
-      "version": "v1.5.0",
+      "version": "v1.5.1",
       "assets": {
         "noarch": {
-          "file": "luci-app-vantage-aps-1.5.0-r1.apk",
+          "file": "luci-app-vantage-aps-1.5.1-r1.apk",
           "match": "luci-app-vantage-aps-[0-9.]+(?:-r[0-9]+)?[.]apk",
-          "sha256": "47870a0e69061adf6d29ad5a5128464d953f9f01469a7b46ee5663cf9ca0efc7"
+          "sha256": "081e833ff163653fb219f855566242527067a19b0993bfe83f7334f390988a81"
         }
       }
     },
     {
       "name": "luci-app-vantage-traffic",
       "repo": "https://github.com/anothaDev/luci-theme-vantage",
-      "version": "v1.5.0",
+      "version": "v1.5.1",
       "assets": {
         "noarch": {
-          "file": "luci-app-vantage-traffic-1.5.0-r1.apk",
+          "file": "luci-app-vantage-traffic-1.5.1-r1.apk",
           "match": "luci-app-vantage-traffic-[0-9.]+(?:-r[0-9]+)?[.]apk",
-          "sha256": "27a3c52a4b393095375b87c5517a850c75e4059e6baad662286d78f6f6e39671"
+          "sha256": "aa35c200663189a917c16ca65f4b0e1ae5db084c8e2595ab72012e65ff294fed"
         }
       }
     },
     {
       "name": "luci-app-vantage-tailscale",
       "repo": "https://github.com/anothaDev/luci-theme-vantage",
-      "version": "v1.5.0",
+      "version": "v1.5.1",
       "assets": {
         "noarch": {
-          "file": "luci-app-vantage-tailscale-1.5.0-r1.apk",
+          "file": "luci-app-vantage-tailscale-1.5.1-r1.apk",
           "match": "luci-app-vantage-tailscale-[0-9.]+(?:-r[0-9]+)?[.]apk",
-          "sha256": "53bea673eb6b6cabd77c0b3ffedfc3c6d127b81e1ba1ad81bfd01c61f66b5446"
+          "sha256": "a9b9e0870a22c8257f734ef4bc4956c00dedbacd6bc1852831eb28c1c6c12df7"
         }
       }
     },
@@ -192,7 +192,7 @@
     {
       "name": "pangolin-cli",
       "repo": "https://github.com/fosrl/cli",
-      "version": "0.24.3",
+      "version": "0.25.0",
       "binary": {
         "path": "usr/bin/pangolin",
         "revision": 6,
@@ -202,11 +202,11 @@
       "assets": {
         "x86_64": {
           "file": "pangolin-cli_linux_amd64",
-          "sha256": "7b048b3fb0d39a9b942ab5529a872820680a98c31374371c88972e0248b7f383"
+          "sha256": "e83382e3ed76cc703ed76d71670c22dca67b8b50c3672ee63c04d4a8cee4d7ce"
         },
         "aarch64_cortex-a53": {
           "file": "pangolin-cli_linux_arm64",
-          "sha256": "1a84d14e9d55c28f00e7338ba856affe7e79a5fb3766875ce60287b04d379c6e"
+          "sha256": "bea7bea9ff99d103a38c0f56234dfd244ba87a43df05dd877cc9eec7e973a6fa"
         }
       }
     },
