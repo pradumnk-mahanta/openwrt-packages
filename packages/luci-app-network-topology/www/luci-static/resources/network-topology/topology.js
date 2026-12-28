@@ -2353,10 +2353,14 @@ function TopologyPanel(opts) {
 	this._deviceNodes = [];
 	this._deviceRateEls = new Map();
 	this.colDevices = null;
+	this._baseCols = [];
 	this.wireMap = Object.create(null);
 	this.pinItems = [];
 	this.wireRaf = 0;
 	this.flowRaf = 0;
+	this._expandAnimRaf = 0;
+	this._closing = false;
+	this._deviceWireOpacity = 1;
 	this._lastFrame = 0;
 	this._canvasW = 0;
 	this._canvasH = 0;
@@ -2486,6 +2490,7 @@ TopologyPanel.prototype.render = function (model) {
 };
 
 TopologyPanel.prototype.buildSkeleton = function (m) {
+	this._clearExpandAnim();
 	this._laidOut = false;
 	this.stopFlows();
 	Object.keys(this.wireMap).forEach((k) => {
@@ -2497,6 +2502,7 @@ TopologyPanel.prototype.buildSkeleton = function (m) {
 	this.pinItems = [];
 	this.pinKey = '';
 	this.grid.innerHTML = '';
+	this._baseCols = [];
 	if (!m) {
 		this.nodes = null;
 		return;
@@ -2877,6 +2883,7 @@ TopologyPanel.prototype.buildSkeleton = function (m) {
 	this.grid.appendChild(colRouter);
 	this.grid.appendChild(colDown);
 	this.grid.appendChild(this.colDevices);
+	this._baseCols = [colUp, colLink, colRouter, colDown];
 	this.nodes = n;
 };
 
@@ -3186,27 +3193,212 @@ TopologyPanel.prototype.resolveExpanded = function () {
 	return null;
 };
 
+const EXPAND_OPEN_MS = 300;
+const EXPAND_SWITCH_MS = 220;
+const EXPAND_CLOSE_OUT_MS = 180;
+const EXPAND_CLOSE_FLIP_MS = 260;
+const EXPAND_SLIDE_PX = 28;
+
+function setCssProp(el, prop, val) {
+	if (!el || !el.style) return;
+	if (!val && typeof el.style.removeProperty === 'function') el.style.removeProperty(prop);
+	else if (typeof el.style.setProperty === 'function') el.style.setProperty(prop, val || '');
+}
+
+function easeOutQuart(p) {
+	const t = Math.max(0, Math.min(1, p));
+	return 1 - Math.pow(1 - t, 4);
+}
+
+function easeInQuad(p) {
+	const t = Math.max(0, Math.min(1, p));
+	return t * t;
+}
+
+TopologyPanel.prototype._clearExpandAnim = function () {
+	if (this._expandAnimRaf && typeof window.cancelAnimationFrame === 'function')
+		window.cancelAnimationFrame(this._expandAnimRaf);
+	this._expandAnimRaf = 0;
+	this._closing = false;
+	this._deviceWireOpacity = 1;
+	if (this.stage && this.stage.classList) this.stage.classList.remove('is-animating');
+	arr(this._baseCols).forEach((col) => {
+		setCssProp(col, 'transform', '');
+		setCssProp(col, 'will-change', '');
+	});
+	if (this.colDevices) {
+		setCssProp(this.colDevices, 'transform', '');
+		setCssProp(this.colDevices, 'opacity', '');
+		setCssProp(this.colDevices, 'will-change', '');
+	}
+	Object.keys(this.wireMap || {}).forEach((k) => {
+		if (k.startsWith('d:') && this.wireMap[k] && this.wireMap[k].base)
+			setCssProp(this.wireMap[k].base, 'opacity', '');
+	});
+};
+
+TopologyPanel.prototype._canAnimateExpand = function () {
+	return !this._destroyed &&
+		!!(this.stage && this.stage.isConnected) &&
+		this._laidOut &&
+		!isReducedMotion() &&
+		typeof window.requestAnimationFrame === 'function';
+};
+
+TopologyPanel.prototype._snapshotBaseCols = function () {
+	if (!this._baseCols || !this._baseCols.length || !this.stage || !this.stage.isConnected) return null;
+	return this._baseCols.map((col) => col.getBoundingClientRect().left);
+};
+
+TopologyPanel.prototype._runAnimLoop = function (durationMs, onStep, onDone) {
+	if (this._expandAnimRaf && typeof window.cancelAnimationFrame === 'function')
+		window.cancelAnimationFrame(this._expandAnimRaf);
+	let t0 = null;
+	const tick = (ts) => {
+		this._expandAnimRaf = 0;
+		if (this._destroyed || !this.stage.isConnected || isReducedMotion()) {
+			this._clearExpandAnim();
+			this.drawWires();
+			if (onDone) onDone(true);
+			return;
+		}
+		const now = finite(ts) ? ts : Date.now();
+		if (t0 === null) t0 = now;
+		const p = durationMs > 0 ? Math.min(1, (now - t0) / durationMs) : 1;
+		onStep(p);
+		if (p < 1) {
+			this._expandAnimRaf = window.requestAnimationFrame(tick);
+		}
+		else if (onDone) {
+			onDone(false);
+		}
+	};
+	this._expandAnimRaf = window.requestAnimationFrame(tick);
+};
+
+TopologyPanel.prototype._animateOpenOrSwitch = function (fromLefts, isSwitch) {
+	const cols = this._baseCols || [];
+	const deltas = fromLefts && fromLefts.length === cols.length
+		? cols.map((col, i) => fromLefts[i] - col.getBoundingClientRect().left)
+		: cols.map(() => 0);
+	const slidePx = isSwitch ? 14 : EXPAND_SLIDE_PX;
+	const duration = isSwitch ? EXPAND_SWITCH_MS : EXPAND_OPEN_MS;
+
+	this.stage.classList.add('is-animating');
+	cols.forEach((col, i) => {
+		if (Math.abs(deltas[i]) > 0.5) setCssProp(col, 'will-change', 'transform');
+	});
+	setCssProp(this.colDevices, 'will-change', 'transform, opacity');
+
+	const applyFrame = (p) => {
+		const e = easeOutQuart(p);
+		const rem = 1 - e;
+		cols.forEach((col, i) => {
+			if (Math.abs(deltas[i]) > 0.5)
+				setCssProp(col, 'transform', 'translateX(' + (deltas[i] * rem).toFixed(2) + 'px)');
+		});
+		setCssProp(this.colDevices, 'transform', 'translateX(' + (slidePx * rem).toFixed(2) + 'px)');
+		setCssProp(this.colDevices, 'opacity', e.toFixed(3));
+		this._deviceWireOpacity = e;
+		this.drawWires();
+	};
+
+	applyFrame(0);
+	this._runAnimLoop(duration, applyFrame, () => {
+		this._clearExpandAnim();
+		this.drawWires();
+	});
+};
+
+TopologyPanel.prototype._finalizeCollapse = function () {
+	this.expanded = null;
+	this._activeExpandedKey = '';
+	this._expandedSig = '';
+	this._expandedSourceBranch = null;
+	this._deviceNodes = [];
+	this._deviceRateEls.clear();
+	this.colDevices.classList.add('hidden');
+	this.colDevices.innerHTML = '';
+	this.stage.classList.remove('is-expanded');
+};
+
 TopologyPanel.prototype.syncExpandedColumn = function (shouldScroll) {
 	if (this._destroyed || !this.colDevices) return;
 	const info = this.resolveExpanded();
+	const prevKey = this._activeExpandedKey || '';
+	const wasExpanded = !this.colDevices.classList.contains('hidden');
+	const canAnim = this._canAnimateExpand();
+
 	if (this._expandedSourceEl && (!info || info.sourceEl !== this._expandedSourceEl)) {
 		this._expandedSourceEl.classList.remove('is-expanded');
 		this._expandedSourceEl.setAttribute('aria-expanded', 'false');
 		this._expandedSourceEl = null;
 	}
 	if (!info) {
-		this.expanded = null;
-		this._expandedSig = '';
-		this._expandedSourceBranch = null;
-		this._deviceNodes = [];
-		this._deviceRateEls.clear();
-		this.colDevices.classList.add('hidden');
-		this.colDevices.innerHTML = '';
-		this.stage.classList.remove('is-expanded');
-		this.scheduleWires();
+		if (!wasExpanded) {
+			this._clearExpandAnim();
+			this._finalizeCollapse();
+			this.scheduleWires();
+			return;
+		}
+		if (!canAnim || this._closing) {
+			if (!canAnim) {
+				this._clearExpandAnim();
+				this._finalizeCollapse();
+				this.scheduleWires();
+			}
+			return;
+		}
+		this._closing = true;
+		this.stage.classList.add('is-animating');
+		setCssProp(this.colDevices, 'will-change', 'transform, opacity');
+		const applyExit = (p) => {
+			const e = easeInQuad(p);
+			setCssProp(this.colDevices, 'transform', 'translateX(' + (22 * e).toFixed(2) + 'px)');
+			setCssProp(this.colDevices, 'opacity', (1 - e).toFixed(3));
+			this._deviceWireOpacity = 1 - e;
+			this.drawWires();
+		};
+		this._runAnimLoop(EXPAND_CLOSE_OUT_MS, applyExit, (aborted) => {
+			if (aborted || this._destroyed) return;
+			const fromLefts = this._snapshotBaseCols();
+			this._clearExpandAnim();
+			this._finalizeCollapse();
+			const cols = this._baseCols || [];
+			const deltas = fromLefts && fromLefts.length === cols.length
+				? cols.map((col, i) => fromLefts[i] - col.getBoundingClientRect().left)
+				: cols.map(() => 0);
+			const anyShift = deltas.some((d) => Math.abs(d) > 0.5);
+			if (!anyShift || !this._canAnimateExpand()) {
+				this.drawWires();
+				return;
+			}
+			this.stage.classList.add('is-animating');
+			cols.forEach((col, i) => {
+				if (Math.abs(deltas[i]) > 0.5) setCssProp(col, 'will-change', 'transform');
+			});
+			const applyBack = (p) => {
+				const rem = 1 - easeOutQuart(p);
+				cols.forEach((col, i) => {
+					if (Math.abs(deltas[i]) > 0.5)
+						setCssProp(col, 'transform', 'translateX(' + (deltas[i] * rem).toFixed(2) + 'px)');
+				});
+				this.drawWires();
+			};
+			applyBack(0);
+			this._runAnimLoop(EXPAND_CLOSE_FLIP_MS, applyBack, () => {
+				this._clearExpandAnim();
+				this.drawWires();
+			});
+		});
 		return;
 	}
 
+	const keyChanged = info.key !== prevKey || !wasExpanded || this._closing;
+	const fromLefts = (canAnim && keyChanged) ? this._snapshotBaseCols() : null;
+	if (keyChanged && (this._expandAnimRaf || this._closing)) this._clearExpandAnim();
+
+	this._activeExpandedKey = info.key;
 	this._expandedSourceEl = info.sourceEl;
 	this._expandedSourceBranch = info.sourceBranch;
 	info.sourceEl.classList.add('is-expanded');
@@ -3316,7 +3508,12 @@ TopologyPanel.prototype.syncExpandedColumn = function (shouldScroll) {
 		if (active) entry.rateEl.textContent = '↓ ' + fmtRate(dn.rate.down) + ' · ↑ ' + fmtRate(dn.rate.up);
 	});
 
-	this.scheduleWires();
+	if (keyChanged && canAnim) {
+		this._animateOpenOrSwitch(fromLefts, wasExpanded && prevKey !== '');
+	}
+	else {
+		this.scheduleWires();
+	}
 	if (shouldScroll && this.scrollWrap && typeof this.scrollWrap.scrollTo === 'function' && typeof window.requestAnimationFrame === 'function') {
 		window.requestAnimationFrame(() => {
 			if (this._destroyed || !this.expanded || !this.scrollWrap) return;
@@ -3470,6 +3667,9 @@ TopologyPanel.prototype.drawWires = function () {
 			if (g.dirs.up.pos >= 0) g.dirs.up.pos = g.dirs.up.pos % g.spec.period;
 		}
 		const active = flowRate(w.down) > 0 || flowRate(w.up) > 0;
+		if (w.key.startsWith('d:')) {
+			setCssProp(g.base, 'opacity', this._deviceWireOpacity < 0.999 ? this._deviceWireOpacity.toFixed(3) : '');
+		}
 		addPin(g.start, w.color, active, w.from === this.nodes.router, w.key);
 		addPin(g.end, w.color, active, w.to === this.nodes.router, w.key);
 	});
@@ -3495,6 +3695,12 @@ TopologyPanel.prototype.drawWires = function () {
 			this.pinLayer.appendChild(c);
 			this.pinItems.push({ el: c, wires: p.wires });
 		});
+	}
+	const devPinOp = this._deviceWireOpacity < 0.999 ? this._deviceWireOpacity.toFixed(3) : '';
+	for (let i = 0; i < this.pinItems.length; i++) {
+		const pi = this.pinItems[i];
+		if (pi.wires.length && pi.wires.every((wk) => wk.startsWith('d:')))
+			setCssProp(pi.el, 'opacity', devPinOp);
 	}
 	this._laidOut = true;
 	this.paintWireState(list);
@@ -3634,9 +3840,12 @@ TopologyPanel.prototype.renderFlowFrame = function (dt) {
 	const opLerp = Math.min(1, dt * 8);
 	let alive = false;
 	const keys = Object.keys(this.wireMap);
+	const devWireOp = this._deviceWireOpacity;
 	for (let i = 0; i < keys.length; i++) {
-		const g = this.wireMap[keys[i]];
+		const wk = keys[i];
+		const g = this.wireMap[wk];
 		if (!g || !g.arc || !g.spec || !(g.len >= 12)) continue;
+		const opScale = wk.startsWith('d:') ? devWireOp : 1;
 		const sp = g.spec;
 		const baseVel = sp.period / (sp.duration / 1000);
 		for (let dIdx = 0; dIdx < 2; dIdx++) {
@@ -3663,7 +3872,7 @@ TopologyPanel.prototype.renderFlowFrame = function (dt) {
 					ctx, g.arc, sHead, sp.beamLen, isUp,
 					isUp ? pal.upRgb : pal.downRgb,
 					isUp ? pal.upSprite : pal.downSprite,
-					ds.op, pal.dark
+					ds.op * opScale, pal.dark
 				);
 			}
 		}
@@ -3704,6 +3913,7 @@ TopologyPanel.prototype.stopFlows = function () {
 TopologyPanel.prototype.destroy = function () {
 	this._destroyed = true;
 	this._laidOut = false;
+	this._clearExpandAnim();
 	if (this.wireRaf && typeof window.cancelAnimationFrame === 'function')
 		window.cancelAnimationFrame(this.wireRaf);
 	this.wireRaf = 0;

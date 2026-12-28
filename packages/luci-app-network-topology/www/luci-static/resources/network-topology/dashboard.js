@@ -613,8 +613,6 @@ function createController(initial, opts) {
 		st.showAll = false;
 		syncSegments();
 		paintClients();
-		if (typeof clientsCard.scrollIntoView === 'function')
-			clientsCard.scrollIntoView({ behavior: reducedMotion() ? 'auto' : 'smooth', block: 'nearest' });
 		if (!reducedMotion()) {
 			clientsCard.classList.remove('nt-card-flash');
 			void clientsCard.offsetWidth;
