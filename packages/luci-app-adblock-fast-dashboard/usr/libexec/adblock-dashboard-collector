@@ -7,8 +7,8 @@
 //   - Saves a single RAM-only checkpoint to /tmp/run/adblock-dashboard/checkpoint.json on
 //     clean SIGTERM / EOF so service restarts and package upgrades keep session history.
 //   - Never performs periodic tmpfs dumps of the rolling ring buffer.
-//   - Keeps summary, top queries, and top devices strictly derived from the buffered rows
-//     via O(1) decrement-on-evict; sweeps stale pending queries by TTL.
+//   - Keeps full-session cumulative counters in bounded hysteresis-pruned maps while
+//     retaining the newest max_rows rows for the DNS Query Log table.
 
 'use strict';
 
@@ -20,7 +20,7 @@ import { mkdir, popen, readfile, rename, stat, unlink, writefile } from 'fs';
 const RUN_DIR = '/tmp/run/adblock-dashboard';
 const CHECKPOINT_PATH = RUN_DIR + '/checkpoint.json';
 const CHECKPOINT_TMP = RUN_DIR + '/checkpoint.json.tmp';
-const CHECKPOINT_VER = 2;
+const CHECKPOINT_VER = 3;
 
 const TAG_CONFIG = 'adblock-dashboard';
 const TAG_CONFIG_PATH = '/etc/config/adblock-dashboard';
@@ -32,6 +32,10 @@ const MAX_PAGE_SIZE = 50;
 const MAX_TOP = 10;
 const MAX_CLIENTS_OUT = 256;
 
+const MAX_DOMAINS_HIGH = 6000;
+const MAX_DOMAINS_LOW = 4000;
+const MAX_CLIENTS_HIGH = 1024;
+const MAX_CLIENTS_LOW = 512;
 const MAX_BLOCKED_DOMAINS_HIGH = 4096;
 const MAX_BLOCKED_DOMAINS_LOW = 2048;
 
@@ -302,126 +306,25 @@ function is_local_host(domain) {
 	return false;
 }
 
-function dec_counter(m, key, status) {
-	let entry = m[key];
-	if (!entry)
+function prune_counter_map(m, high, low) {
+	if (length(m) <= high)
 		return;
-	if (entry.count != null) {
-		entry.count--;
-		if (status && entry[status] != null && entry[status] > 0)
-			entry[status]--;
-		if (entry.count <= 0)
-			delete m[key];
-	}
-	else if (entry.total != null) {
-		entry.total--;
-		if (status && entry[status] != null && entry[status] > 0)
-			entry[status]--;
-		if (entry.total <= 0)
-			delete m[key];
-	}
+	let arr = [];
+	for (let k, v in m)
+		push(arr, [ k, v.count ?? v.total ?? 0, v.last_seen ?? 0 ]);
+	sort(arr, (a, b) => (a[1] - b[1]) || (a[2] - b[2]));
+	let drop = length(arr) - low;
+	for (let i = 0; i < drop; i++)
+		delete m[arr[i][0]];
 }
 
-function evict_event(old) {
-	if (!old)
-		return;
-	let st = (old.status == 'blocked' || old.status == 'rewritten') ? old.status : 'allowed';
-	if (summary.total > 0)
-		summary.total--;
-	if (summary[st] > 0)
-		summary[st]--;
-	if (old.allowlisted && summary.allowlisted > 0)
-		summary.allowlisted--;
-
-	if (length(old.domain)) {
-		dec_counter(dom_map, old.domain, st);
-		if (st == 'blocked')
-			dec_counter(blk_map, old.domain, null);
-		else if (st == 'rewritten')
-			dec_counter(rew_map, old.domain, null);
-	}
-
-	if (length(old.client_ip))
-		dec_counter(cli_map, canon_ip(old.client_ip), st);
-}
-
-function index_row(item) {
-	if (!item)
-		return;
-	let st = (item.status == 'blocked' || item.status == 'rewritten') ? item.status : 'allowed';
-	item.status = st;
-
-	if (row_count >= max_rows && rows[row_head])
-		evict_event(rows[row_head]);
-
-	rows[row_head] = item;
-	row_head = (row_head + 1) % max_rows;
-	if (row_count < max_rows)
-		row_count++;
-
-	summary.total++;
-	summary[st]++;
-	if (item.allowlisted)
-		summary.allowlisted++;
-
-	let seen = item.seq ?? 0;
-	if (length(item.domain)) {
-		let d = dom_map[item.domain];
-		if (!d) {
-			d = { count: 0, allowed: 0, blocked: 0, rewritten: 0, last_seen: seen };
-			dom_map[item.domain] = d;
-		}
-		d.count++;
-		d[st]++;
-		d.last_seen = seen;
-
-		if (st == 'blocked') {
-			let b = blk_map[item.domain];
-			if (!b) {
-				b = { count: 0, last_seen: seen };
-				blk_map[item.domain] = b;
-			}
-			b.count++;
-			b.last_seen = seen;
-		}
-		else if (st == 'rewritten') {
-			let r = rew_map[item.domain];
-			if (!r) {
-				r = { count: 0, last_seen: seen };
-				rew_map[item.domain] = r;
-			}
-			r.count++;
-			r.last_seen = seen;
-		}
-	}
-
-	let cip = item.client_ip;
-	if (length(cip)) {
-		let ck = canon_ip(cip);
-		let c = cli_map[ck];
-		if (!c) {
-			c = { ip: cip, total: 0, allowed: 0, blocked: 0, rewritten: 0, last_seen: seen };
-			cli_map[ck] = c;
-		}
-		c.total++;
-		c[st]++;
-		c.last_seen = seen;
-	}
-}
-
-function recompute_allowlisted() {
-	let count = 0;
+function refresh_row_allowlisted() {
 	for (let i = 0; i < row_count; i++) {
 		let idx = (row_head - 1 - i + max_rows) % max_rows;
 		let row = rows[idx];
-		if (!row)
-			continue;
-		let allow = is_allowlisted(row.domain);
-		row.allowlisted = allow;
-		if (allow)
-			count++;
+		if (row)
+			row.allowlisted = is_allowlisted(row.domain);
 	}
-	summary.allowlisted = count;
 }
 
 function prune_seen_map(m, high, low) {
@@ -462,6 +365,8 @@ function record_event(ev) {
 	if (!length(resp) && ev.forwarded && length(ev.upstream))
 		resp = '-> ' + ev.upstream;
 
+	let st = (ev.status == 'blocked' || ev.status == 'rewritten') ? ev.status : 'allowed';
+	let allow = is_allowlisted(ev.domain);
 	let item = {
 		seq: ev.seq ?? (++seq),
 		ts: ev.ts ?? '',
@@ -470,11 +375,68 @@ function record_event(ev) {
 		qtype: ev.qtype ?? '',
 		response: resp,
 		origin: ev.origin ?? '',
-		status: ev.status,
-		allowlisted: is_allowlisted(ev.domain)
+		status: st,
+		allowlisted: allow
 	};
 
-	index_row(item);
+	rows[row_head] = item;
+	row_head = (row_head + 1) % max_rows;
+	if (row_count < max_rows)
+		row_count++;
+
+	summary.total++;
+	summary[st]++;
+	if (allow)
+		summary.allowlisted++;
+
+	let seen = item.seq;
+	if (length(item.domain)) {
+		let d = dom_map[item.domain];
+		if (!d) {
+			d = { count: 0, allowed: 0, blocked: 0, rewritten: 0, last_seen: seen };
+			dom_map[item.domain] = d;
+		}
+		d.count++;
+		d[st]++;
+		d.last_seen = seen;
+		prune_counter_map(dom_map, MAX_DOMAINS_HIGH, MAX_DOMAINS_LOW);
+
+		if (st == 'blocked') {
+			let b = blk_map[item.domain];
+			if (!b) {
+				b = { count: 0, last_seen: seen };
+				blk_map[item.domain] = b;
+			}
+			b.count++;
+			b.last_seen = seen;
+			prune_counter_map(blk_map, MAX_DOMAINS_HIGH, MAX_DOMAINS_LOW);
+		}
+		else if (st == 'rewritten') {
+			let r = rew_map[item.domain];
+			if (!r) {
+				r = { count: 0, last_seen: seen };
+				rew_map[item.domain] = r;
+			}
+			r.count++;
+			r.last_seen = seen;
+			prune_counter_map(rew_map, MAX_DOMAINS_HIGH, MAX_DOMAINS_LOW);
+		}
+	}
+
+	let cip = item.client_ip;
+	if (length(cip)) {
+		let ck = canon_ip(cip);
+		let c = cli_map[ck];
+		if (!c) {
+			c = { ip: cip, total: 0, allowed: 0, blocked: 0, rewritten: 0, last_seen: seen };
+			cli_map[ck] = c;
+		}
+		c.total++;
+		c[st]++;
+		c.last_seen = seen;
+		prune_counter_map(cli_map, MAX_CLIENTS_HIGH, MAX_CLIENTS_LOW);
+	}
+
 	updated_at = time();
 }
 
@@ -890,7 +852,7 @@ function sweep_pending(flush_all) {
 			allow_memo = {};
 		local_cfg = fresh;
 		if (allow_changed)
-			recompute_allowlisted();
+			refresh_row_allowlisted();
 	}
 }
 
@@ -912,6 +874,11 @@ function save_checkpoint() {
 		saved_at: time(),
 		seq,
 		detected_extra,
+		summary,
+		dom_map,
+		blk_map,
+		rew_map,
+		cli_map,
 		rows: collect_rows_ordered()
 	});
 	if (writefile(CHECKPOINT_TMP, payload) != null)
@@ -932,44 +899,38 @@ function load_checkpoint() {
 		unlink(CHECKPOINT_PATH);
 		return false;
 	}
-	if (type(parsed) != 'object' || parsed.version != CHECKPOINT_VER || type(parsed.rows) != 'array') {
+	if (type(parsed) != 'object' || parsed.version != CHECKPOINT_VER || type(parsed.summary) != 'object') {
 		unlink(CHECKPOINT_PATH);
 		return false;
 	}
 
 	seq = (type(parsed.seq) == 'int') ? parsed.seq : 0;
 	detected_extra = !!parsed.detected_extra;
-	summary = { total: 0, allowed: 0, blocked: 0, rewritten: 0, allowlisted: 0 };
-	dom_map = {};
-	blk_map = {};
-	rew_map = {};
-	cli_map = {};
+	summary = {
+		total: parsed.summary.total ?? 0,
+		allowed: parsed.summary.allowed ?? 0,
+		blocked: parsed.summary.blocked ?? 0,
+		rewritten: parsed.summary.rewritten ?? 0,
+		allowlisted: parsed.summary.allowlisted ?? 0
+	};
+	dom_map = (type(parsed.dom_map) == 'object') ? parsed.dom_map : {};
+	blk_map = (type(parsed.blk_map) == 'object') ? parsed.blk_map : {};
+	rew_map = (type(parsed.rew_map) == 'object') ? parsed.rew_map : {};
+	cli_map = (type(parsed.cli_map) == 'object') ? parsed.cli_map : {};
+
 	rows = [];
 	row_head = 0;
 	row_count = 0;
-
-	let loaded = parsed.rows;
+	let loaded = (type(parsed.rows) == 'array') ? parsed.rows : [];
 	if (length(loaded) > max_rows)
 		loaded = slice(loaded, length(loaded) - max_rows);
-
 	for (let r in loaded) {
-		if (type(r) != 'object' || !r.status)
+		if (type(r) != 'object')
 			continue;
-		let domain = (type(r.domain) == 'string') ? r.domain : '';
-		let rseq = (type(r.seq) == 'int') ? r.seq : (++seq);
-		if (rseq > seq)
-			seq = rseq;
-		index_row({
-			seq: rseq,
-			ts: (type(r.ts) == 'string') ? r.ts : '',
-			client_ip: (type(r.client_ip) == 'string') ? r.client_ip : '',
-			domain,
-			qtype: (type(r.qtype) == 'string') ? r.qtype : '',
-			response: (type(r.response) == 'string') ? r.response : '',
-			origin: (type(r.origin) == 'string') ? r.origin : '',
-			status: (type(r.status) == 'string') ? r.status : 'allowed',
-			allowlisted: is_allowlisted(domain)
-		});
+		rows[row_head] = r;
+		row_head = (row_head + 1) % max_rows;
+		if (row_count < max_rows)
+			row_count++;
 	}
 	updated_at = parsed.saved_at ?? time();
 	unlink(CHECKPOINT_PATH);

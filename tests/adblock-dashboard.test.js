@@ -382,12 +382,11 @@ test('package layout, LF line endings, metadata, ACL isolation, and security con
 	assert.match(collector, /import \* as uloop from 'uloop';/);
 	assert.match(collector, /conn\.publish\('adblock_dashboard\.collector', ubus_methods\)/);
 	assert.match(collector, /MAX_ROWS\s*=\s*10000/);
-	assert.match(collector, /CHECKPOINT_VER\s*=\s*2/, 'bumps checkpoint version to drop stale cumulative v1 checkpoints');
+	assert.match(collector, /CHECKPOINT_VER\s*=\s*3/, 'bumps checkpoint version to drop single-window v2 checkpoints');
 	assert.match(collector, /function load_max_rows\(\)/, 'supports optional max_rows cap in /etc/config/adblock-dashboard');
-	assert.match(collector, /function evict_event\(old\)/, 'decrements counters when ring buffer evicts oldest row');
-	assert.match(collector, /function index_row\(item\)/, 'indexes buffered rows and replays checkpoints through one path');
-	assert.match(collector, /function recompute_allowlisted\(\)/, 'recomputes allowlisted counts when allowlist config changes');
-	assert.equal(/prune_counter_map|MAX_DOMAINS_HIGH|MAX_CLIENTS_HIGH/.test(collector), false, 'does not prune active domain/client counters below the buffered ring window');
+	assert.match(collector, /MAX_DOMAINS_HIGH\s*=\s*6000[\s\S]*MAX_DOMAINS_LOW\s*=\s*4000/, 'uses hysteresis pruning on domain map');
+	assert.match(collector, /MAX_CLIENTS_HIGH\s*=\s*1024[\s\S]*MAX_CLIENTS_LOW\s*=\s*512/, 'uses hysteresis pruning on client map');
+	assert.match(collector, /function refresh_row_allowlisted\(\)/, 'updates buffered row allowlisted flags without overwriting full-session summary');
 	assert.match(collector, /PENDING_TTL_S\s*=\s*10/, 'sweeps stale pending queries with TTL');
 	assert.match(collector, /checkpoint\.json/, 'checkpoints only on shutdown/EOF in tmpfs');
 	assert.match(collector, /kill_logread_child\(\)/, 'kills logread -f child on shutdown/EOF');
@@ -415,7 +414,7 @@ test('package layout, LF line endings, metadata, ACL isolation, and security con
 	assert.match(collector, /hide_noise:\s*true/, 'collector exposes hide_noise query arg defaulted to true');
 	assert.equal(pkg.local.arch, 'noarch');
 	assert.equal(/^['"]require\s+view\.adblock-fast\.overview(?:\s+as\s+\S+)?['"]\s*;/m.test(fs.readFileSync(viewPath, 'utf8')), false, 'must not require view.adblock-fast.overview (LuCI loader calls new _class() triggering View.__init__)');
-	assert.equal(pkg.local.revision, 14);
+	assert.equal(pkg.local.revision, 15);
 	for (const dep of ['luci-base', 'luci-app-adblock-fast', 'rpcd-mod-ucode', 'ucode', 'ucode-mod-fs', 'ucode-mod-uci', 'ucode-mod-ubus', 'ucode-mod-uloop']) {
 		assert.match(pkg.local.depends, new RegExp(`\\b${dep}\\b`));
 	}
@@ -1093,36 +1092,94 @@ return view.extend({
 	}
 });
 
-test('collector KPI subtitle and tooltip reflect single rolling buffered window', async () => {
+test('collector UI labels both windows explicitly and explains 0 buffered rows with session counts', async () => {
 	const env = createMockDom();
 	const model = loadLuciModule(path.join(RES, 'adblock-dashboard', 'model.js'), env);
+	const deviceId = 'fd68:83c6:15ac:0:364a:38df:238f:cf9c';
+	const makePayload = (totalFiltered = 0, rows = []) => ({
+		summary: { total: 545727, allowed: 283810, blocked: 225474, rewritten: 36443, allowlisted: 25 },
+		top: {
+			queries: [{ domain: 'old.example.com', count: 12000, allowlisted: false }],
+			blocked: [{ domain: 'old.example.com', count: 9000, allowlisted: false }],
+			rewritten: [],
+			clients: [{ id: deviceId, name: deviceId, ip: deviceId, source: 'ip', tags: [], total: 114297, blocked: 94405 }]
+		},
+		devices: [{ id: deviceId, name: deviceId, ip: deviceId, source: 'ip', tags: [], total: 114297, blocked: 94405 }],
+		tags: [],
+		allowlist: [],
+		meta: {
+			installed: true, enabled: true, dns: 'dnsmasq.servers', logqueries: 'extra',
+			source: 'collector', rows_buffered: 10000, max_rows: 10000,
+			log_size: 131072, log_ok: true, truncated: true, updated_at: 1700000000,
+			total_filtered: totalFiltered, page: 1, page_size: 50, total_pages: Math.max(1, Math.ceil(totalFiltered / 50))
+		},
+		rows
+	});
+
 	const requires = {
-		rpc: { declare: () => () => Promise.resolve({}) },
+		rpc: { declare: (spec) => () => Promise.resolve(spec.method === 'tags' ? { devices: [] } : makePayload(0, [])) },
 		poll: { add: () => {}, remove: () => {} },
 		'adblock-dashboard.model': model
 	};
 	const dash = loadLuciModule(path.join(RES, 'adblock-dashboard', 'dashboard.js'), env, { requires });
 	const ctrl = dash.createController({
 		tagData: { devices: [] },
-		queryData: {
-			summary: { total: 10000, allowed: 5200, blocked: 4130, rewritten: 670, allowlisted: 25 },
-			top: { queries: [], blocked: [], rewritten: [], clients: [] },
-			devices: [],
-			tags: [],
-			allowlist: [],
-			meta: {
-				installed: true, enabled: true, dns: 'dnsmasq.servers', logqueries: 'extra',
-				source: 'collector', rows_buffered: 10000, max_rows: 10000,
-				log_size: 131072, log_ok: true, truncated: true, updated_at: 1700000000,
-				total_filtered: 10000, page: 1, page_size: 50, total_pages: 200
-			},
-			rows: []
-		}
+		queryData: makePayload(10000, [{
+			ts: '10:52:14', device: 'TV', device_id: 'aa:bb:cc:dd:ee:01', auto_name: 'TV',
+			ip: '192.168.1.20', mac: 'aa:bb:cc:dd:ee:01', source: 'static', tags: [],
+			domain: 'example.com', qtype: 'A', response: '1.2.3.4', origin: 'upstream', status: 'allowed', allowlisted: false
+		}])
 	}, { usePoll: false });
 
-	const totalCard = ctrl.root.querySelector('.abfd-kpi-total');
-	assert.equal(totalCard.querySelector('.abfd-kpi-sub').textContent, 'Latest 10,000 / 10,000 buffered queries');
-	assert.equal(/Full session/.test(ctrl.root.textContent), false);
+	assert.equal(ctrl.root.querySelector('.abfd-kpi-total').querySelector('.abfd-kpi-sub').textContent, 'Full session · table keeps latest 10,000 / 10,000');
+	assert.equal(ctrl.root.querySelectorAll('.abfd-meta-pill').filter((p) => p.textContent === 'Full session').length, 2);
+	assert.ok(ctrl.root.querySelectorAll('.abfd-meta-pill').some((p) => p.textContent === 'Latest 10,000 / 10,000 rows'));
+	assert.match(ctrl.root.querySelector('.abfd-pagination').textContent, /Showing 1–50 of 10,000 queries \(in latest 10,000 buffered\)/);
+
+	const flush = () => new Promise((r) => setImmediate(r));
+
+	// Turn off Hide PTR / localhost and click the top device -> 0 rows with explicit session count explanation.
+	const hideBtn = ctrl.root.querySelectorAll('.abfd-chip').find((b) => b.textContent === 'Hide PTR / localhost');
+	hideBtn.click();
+	await flush();
+	let allRankRows = ctrl.root.querySelectorAll('.abfd-rank-row');
+	assert.equal(allRankRows.length, 2);
+	allRankRows[1].click();
+	await flush();
+	assert.equal(
+		ctrl.root.querySelector('tbody').textContent,
+		`${deviceId} has 114,297 queries in session; 0 in the latest 10,000 buffered rows.`
+	);
+	assert.match(ctrl.root.querySelector('.abfd-pagination').textContent, /Showing 0 queries \(in latest 10,000 buffered\)/);
+
+	// With an extra filter active (Hide PTR / localhost), wording qualifies "matching current filters".
+	hideBtn.click();
+	await flush();
+	assert.equal(
+		ctrl.root.querySelector('tbody').textContent,
+		`${deviceId} has 114,297 queries in session; 0 matching current filters in the latest 10,000 buffered rows.`
+	);
+
+	// Domain filter empty message shows session count from Top Queries.
+	ctrl.root.querySelectorAll('.abfd-chip').find((b) => b.textContent === 'Clear all').click();
+	await flush();
+	allRankRows = ctrl.root.querySelectorAll('.abfd-rank-row');
+	allRankRows[0].click();
+	await flush();
+	assert.equal(
+		ctrl.root.querySelector('tbody').textContent,
+		'old.example.com has 12,000 queries in session; 0 in the latest 10,000 buffered rows.'
+	);
+
+	// Status filter empty message shows session count from summary.
+	ctrl.root.querySelectorAll('.abfd-chip').find((b) => b.textContent === 'Clear all').click();
+	await flush();
+	ctrl.root.querySelector('.abfd-kpi-blocked').click();
+	await flush();
+	assert.equal(
+		ctrl.root.querySelector('tbody').textContent,
+		'225,474 blocked queries in session; 0 matching in the latest 10,000 buffered rows.'
+	);
 });
 
 function extractUcodeFn(src, fnName) {
@@ -1176,23 +1233,28 @@ function makeUcodeRuntime(extra = {}) {
 	}, extra);
 }
 
-test('collector ring buffer decrement-on-evict, allowlist recompute, and checkpoint v2 stay exact', () => {
+test('collector retains full-session counters across ring eviction, refreshes row flags without clobbering summary, and uses checkpoint v3', () => {
 	const collectorSrc = fs.readFileSync(path.join(PKG, 'usr', 'libexec', 'adblock-dashboard-collector'), 'utf8');
 	const fnNames = [
 		'norm_ip', 'canon_ip', 'matches_allowlist', 'is_allowlisted',
-		'dec_counter', 'evict_event', 'index_row', 'recompute_allowlisted',
+		'prune_counter_map', 'refresh_row_allowlisted', 'record_event',
 		'collect_rows_ordered', 'save_checkpoint', 'load_checkpoint', 'build_top'
 	];
 	const body = fnNames.map((n) => ucodeToJs(extractUcodeFn(collectorSrc, n))).join('\n');
 
 	const files = new Map();
 	const sandbox = makeUcodeRuntime({
-		CHECKPOINT_VER: 2,
+		CHECKPOINT_VER: 3,
 		CHECKPOINT_PATH: '/tmp/run/adblock-dashboard/checkpoint.json',
 		CHECKPOINT_TMP: '/tmp/run/adblock-dashboard/checkpoint.json.tmp',
 		RUN_DIR: '/tmp/run/adblock-dashboard',
 		MAX_TOP: 10,
 		MAX_CLIENTS_OUT: 256,
+		MAX_DOMAINS_HIGH: 6000,
+		MAX_DOMAINS_LOW: 4000,
+		MAX_CLIENTS_HIGH: 1024,
+		MAX_CLIENTS_LOW: 512,
+		MAX_ANSWERS: 3,
 		RE_IPV4: /^[0-9]{1,3}(\.[0-9]{1,3}){3}$/,
 		RE_IPV6: /^[0-9a-fA-F:]+$/,
 		RE_ZONE: /%[^%]+$/,
@@ -1210,91 +1272,61 @@ test('collector ring buffer decrement-on-evict, allowlist recompute, and checkpo
 	});
 
 	const api = vm.runInNewContext(
-		body + '\n;({ index_row, recompute_allowlisted, collect_rows_ordered, save_checkpoint, load_checkpoint, build_top, getState: () => ({ max_rows, summary, dom_map, blk_map, rew_map, cli_map, row_count, row_head, rows }), setAllowlist: (list) => { local_cfg = { allowlist: list }; allow_memo = {}; }, setMaxRows: (n) => { max_rows = n; } });',
+		body + '\n;({ record_event, refresh_row_allowlisted, collect_rows_ordered, save_checkpoint, load_checkpoint, build_top, getState: () => ({ max_rows, summary, dom_map, blk_map, rew_map, cli_map, row_count, row_head, rows }), setAllowlist: (list) => { local_cfg = { allowlist: list }; allow_memo = {}; }, setMaxRows: (n) => { max_rows = n; } });',
 		sandbox
 	);
 
-	function assertParity() {
-		const st = api.getState();
-		const ordered = api.collect_rows_ordered();
-		assert.equal(ordered.length, st.row_count);
-		assert.ok(st.row_count <= st.max_rows);
-
-		const expSummary = { total: 0, allowed: 0, blocked: 0, rewritten: 0, allowlisted: 0 };
-		const expDom = {};
-		const expBlk = {};
-		const expRew = {};
-		const expCli = {};
-		for (const r of ordered) {
-			expSummary.total++;
-			expSummary[r.status]++;
-			if (r.allowlisted) expSummary.allowlisted++;
-			expDom[r.domain] = (expDom[r.domain] || 0) + 1;
-			if (r.status === 'blocked') expBlk[r.domain] = (expBlk[r.domain] || 0) + 1;
-			if (r.status === 'rewritten') expRew[r.domain] = (expRew[r.domain] || 0) + 1;
-			const ck = sandbox.canon_ip(r.client_ip);
-			expCli[ck] = (expCli[ck] || 0) + 1;
-		}
-
-		assert.deepEqual(JSON.parse(JSON.stringify(st.summary)), expSummary);
-		assert.deepEqual(Object.keys(st.dom_map).sort(), Object.keys(expDom).sort());
-		assert.deepEqual(Object.keys(st.blk_map).sort(), Object.keys(expBlk).sort());
-		assert.deepEqual(Object.keys(st.rew_map).sort(), Object.keys(expRew).sort());
-		assert.deepEqual(Object.keys(st.cli_map).sort(), Object.keys(expCli).sort());
-		for (const [d, n] of Object.entries(expDom)) assert.equal(st.dom_map[d].count, n);
-		for (const [d, n] of Object.entries(expBlk)) assert.equal(st.blk_map[d].count, n);
-		for (const [d, n] of Object.entries(expRew)) assert.equal(st.rew_map[d].count, n);
-		for (const [c, n] of Object.entries(expCli)) assert.equal(st.cli_map[c].total, n);
-	}
-
-	// Burst an early IPv6 device (like the reported top device) then push 120 newer queries to evict it completely.
+	// Burst an early IPv6 device (15 blocked queries), then push 120 newer queries to evict it from rows.
 	for (let i = 0; i < 15; i++) {
-		api.index_row({
+		api.record_event({
 			seq: i + 1, ts: '10:00:00',
-			client_ip: i % 2 === 0 ? 'fd68:83c6:15ac:0:364a:38df:238f:cf9c' : 'FD68:83C6:15AC::364A:38DF:238F:CF9C',
-			domain: 'old-ads.example.com', qtype: 'A', response: '0.0.0.0', origin: 'addnhosts',
-			status: 'blocked', allowlisted: false
+			ip: i % 2 === 0 ? 'fd68:83c6:15ac:0:364a:38df:238f:cf9c' : 'FD68:83C6:15AC::364A:38DF:238F:CF9C',
+			domain: 'old-ads.example.com', qtype: 'A', answers: ['0.0.0.0'], origin: 'addnhosts',
+			status: 'blocked'
 		});
 	}
-	assertParity();
-
 	const statuses = ['allowed', 'blocked', 'rewritten'];
 	for (let i = 0; i < 120; i++) {
 		const domain = i % 5 === 0 ? 'safe.example.com' : `d${i % 7}.example.com`;
-		api.index_row({
+		api.record_event({
 			seq: 16 + i, ts: '10:05:00',
-			client_ip: i % 3 === 0 ? '192.168.1.10' : (i % 3 === 1 ? 'fd68::1' : 'FD68:0::0001'),
-			domain, qtype: 'A', response: '1.2.3.4', origin: 'upstream',
-			status: statuses[i % 3], allowlisted: domain === 'safe.example.com'
+			ip: i % 3 === 0 ? '192.168.1.10' : (i % 3 === 1 ? 'fd68::1' : 'FD68:0::0001'),
+			domain, qtype: 'A', answers: ['1.2.3.4'], origin: 'upstream',
+			status: statuses[i % 3]
 		});
-		assertParity();
 	}
 
-	// Evicted device and domain must be completely gone from Top lists and maps.
+	const st = api.getState();
+	assert.equal(st.summary.total, 135);
+	assert.equal(st.summary.blocked, 55);
+	assert.equal(st.summary.allowlisted, 24);
+	assert.equal(st.row_count, 20);
+	assert.equal(api.collect_rows_ordered().some((r) => r.client_ip.toLowerCase().includes('cf9c')), false);
 	const top = api.build_top();
-	assert.equal(top.clients.some((c) => c.ip.toLowerCase().includes('cf9c')), false);
-	assert.equal(top.blocked.some((d) => d.domain === 'old-ads.example.com'), false);
+	assert.equal(top.clients.some((c) => c.ip.toLowerCase().includes('cf9c') && c.total === 15), true);
+	assert.equal(top.blocked.some((d) => d.domain === 'old-ads.example.com' && d.count === 15), true);
 
-	// Allowlist change recomputes row flags and summary.allowlisted accurately.
+	// Allowlist change updates buffered row flags while preserving full-session summary.allowlisted.
 	api.setAllowlist(['d0.example.com']);
-	api.recompute_allowlisted();
-	assertParity();
+	api.refresh_row_allowlisted();
+	assert.equal(api.getState().summary.allowlisted, 24);
+	assert.equal(api.collect_rows_ordered().some((r) => r.domain === 'd0.example.com' && r.allowlisted === true), true);
+	assert.equal(api.collect_rows_ordered().some((r) => r.domain === 'safe.example.com' && r.allowlisted === true), false);
 
-	// Checkpoint v2 omits stale map fields and rebuilds cleanly when max_rows shrinks.
+	// Checkpoint v3 saves full-session maps and trims rows when max_rows shrinks.
 	api.save_checkpoint();
 	const cp = JSON.parse(files.get('/tmp/run/adblock-dashboard/checkpoint.json'));
-	assert.equal(cp.version, 2);
-	assert.equal(cp.summary, undefined);
-	assert.equal(cp.cli_map, undefined);
+	assert.equal(cp.version, 3);
+	assert.equal(cp.summary.total, 135);
 	assert.equal(cp.rows.length, 20);
 
 	api.setMaxRows(10);
 	assert.equal(api.load_checkpoint(), true);
+	assert.equal(api.getState().summary.total, 135);
 	assert.equal(api.getState().row_count, 10);
-	assertParity();
 
-	// Stale v1 checkpoint is rejected and discarded.
-	files.set('/tmp/run/adblock-dashboard/checkpoint.json', JSON.stringify({ version: 1, summary: { total: 545727 }, rows: [] }));
+	// Stale v2 single-window checkpoint is rejected and discarded so collector backfills full session.
+	files.set('/tmp/run/adblock-dashboard/checkpoint.json', JSON.stringify({ version: 2, rows: [] }));
 	assert.equal(api.load_checkpoint(), false);
 	assert.equal(files.has('/tmp/run/adblock-dashboard/checkpoint.json'), false);
 });
