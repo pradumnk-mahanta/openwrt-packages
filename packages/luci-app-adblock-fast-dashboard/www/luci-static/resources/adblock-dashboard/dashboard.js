@@ -621,7 +621,7 @@ function createController(initial, opts) {
 			if (meta.source === 'collector') {
 				const buffered = model.formatNumber(meta.rows_buffered || 0);
 				sourcePill.textContent = 'Collector · ' + buffered + ' rows';
-				sourcePill.setAttribute('title', 'Streaming uloop + ubus collector active (zero flash writes)');
+				sourcePill.setAttribute('title', 'Streaming uloop + ubus collector active (single rolling window, zero flash writes)');
 			}
 			else if (meta.source === 'backfilling') {
 				sourcePill.textContent = 'Backfilling…';
@@ -709,8 +709,11 @@ function createController(initial, opts) {
 		const s = (state.data && state.data.summary) || { total: 0, allowed: 0, blocked: 0, rewritten: 0 };
 		const meta = (state.data && state.data.meta) || {};
 		kpiTotal.valEl.textContent = model.formatNumber(s.total);
-		if (meta.source === 'collector')
-			kpiTotal.subEl.textContent = 'Full session (' + model.formatNumber(meta.rows_buffered || 0) + ' rows buffered)';
+		if (meta.source === 'collector') {
+			const buffered = model.formatNumber(meta.rows_buffered || 0);
+			const cap = meta.max_rows ? (' / ' + model.formatNumber(meta.max_rows)) : '';
+			kpiTotal.subEl.textContent = 'Latest ' + buffered + cap + ' buffered queries';
+		}
 		else if (meta.source === 'backfilling')
 			kpiTotal.subEl.textContent = 'Backfilling RAM log…';
 		else if (meta.source === 'fallback')

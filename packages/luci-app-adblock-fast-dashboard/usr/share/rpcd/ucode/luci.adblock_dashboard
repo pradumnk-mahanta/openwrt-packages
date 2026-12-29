@@ -1666,6 +1666,7 @@ function collect_device_filter_ips(ctx, device, tag) {
 	let out = [];
 	let seen = {};
 	let d_lc = lc(trim(device ?? ''));
+	let d_canon = length(norm_mac(d_lc)) ? '' : canon_ip(d_lc);
 	let t_lc = lc(trim(tag ?? ''));
 
 	function add_ip(ip) {
@@ -1676,41 +1677,40 @@ function collect_device_filter_ips(ctx, device, tag) {
 		}
 	}
 
+	function has_tag(tags) {
+		if (!length(t_lc))
+			return true;
+		for (let t in tags) {
+			if (lc(t) == t_lc)
+				return true;
+		}
+		return false;
+	}
+
 	for (let ck, entry in ctx.ip_map) {
 		let dev = resolve_device(entry.ip, ctx);
-		if (length(d_lc) && lc(dev.id) != d_lc && canon_ip(dev.ip) != canon_ip(d_lc) && lc(dev.ip) != d_lc)
+		if (length(d_lc) && lc(dev.id) != d_lc && (!length(d_canon) || canon_ip(dev.ip) != d_canon) && lc(dev.ip) != d_lc)
 			continue;
-		if (length(t_lc)) {
-			let hit = false;
-			for (let t in dev.tags) {
-				if (lc(t) == t_lc) {
-					hit = true;
-					break;
-				}
-			}
-			if (!hit)
-				continue;
-		}
+		if (!has_tag(dev.tags))
+			continue;
 		add_ip(entry.ip);
 	}
 
 	for (let rec in ctx.custom.list) {
 		let dev = resolve_device(length(rec.ip) ? rec.ip : rec.mac, ctx);
-		if (length(d_lc) && lc(dev.id) != d_lc && lc(rec.id) != d_lc && canon_ip(rec.ip) != canon_ip(d_lc))
+		if (length(d_lc) && lc(dev.id) != d_lc && lc(rec.id) != d_lc && (!length(d_canon) || canon_ip(rec.ip) != d_canon))
 			continue;
-		if (length(t_lc)) {
-			let hit = false;
-			for (let t in dev.tags) {
-				if (lc(t) == t_lc) {
-					hit = true;
-					break;
-				}
-			}
-			if (!hit)
-				continue;
-		}
+		if (!has_tag(dev.tags))
+			continue;
 		if (length(rec.ip))
 			add_ip(rec.ip);
+	}
+
+	// Ensure IP-only devices remain filterable even when absent from ip_map/neighbor cache.
+	if (length(d_canon)) {
+		let dev = resolve_device(d_canon, ctx);
+		if (has_tag(dev.tags))
+			add_ip(d_canon);
 	}
 
 	return out;
@@ -1902,8 +1902,9 @@ function merge_collector_response(col, cfg, ctx) {
 			log_ok: true,
 			source: col.source ?? 'collector',
 			rows_buffered: col.rows_buffered ?? 0,
+			max_rows: col.max_rows ?? MAX_EVENTS,
 			domains_tracked: col.domains_tracked ?? 0,
-			truncated: (col.rows_buffered ?? 0) >= 10000,
+			truncated: (col.rows_buffered ?? 0) >= (col.max_rows ?? MAX_EVENTS),
 			updated_at: col.updated_at ?? time(),
 			total_filtered: col.total_filtered ?? 0,
 			page: col.page ?? 1,
@@ -1948,6 +1949,7 @@ const methods = {
 					logqueries: lq,
 					source: col.source ?? 'collector',
 					rows_buffered: col.rows_buffered ?? 0,
+					max_rows: col.max_rows ?? MAX_EVENTS,
 					enabled: cfg.enabled,
 					installed: cfg.installed,
 					updated_at: col.updated_at ?? time()
