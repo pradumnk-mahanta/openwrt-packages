@@ -382,7 +382,12 @@ test('package layout, LF line endings, metadata, ACL isolation, and security con
 	assert.match(collector, /import \* as uloop from 'uloop';/);
 	assert.match(collector, /conn\.publish\('adblock_dashboard\.collector', ubus_methods\)/);
 	assert.match(collector, /MAX_ROWS\s*=\s*10000/);
-	assert.match(collector, /MAX_DOMAINS_HIGH\s*=\s*6000[\s\S]*MAX_DOMAINS_LOW\s*=\s*4000/, 'uses hysteresis pruning on domain map');
+	assert.match(collector, /CHECKPOINT_VER\s*=\s*2/, 'bumps checkpoint version to drop stale cumulative v1 checkpoints');
+	assert.match(collector, /function load_max_rows\(\)/, 'supports optional max_rows cap in /etc/config/adblock-dashboard');
+	assert.match(collector, /function evict_event\(old\)/, 'decrements counters when ring buffer evicts oldest row');
+	assert.match(collector, /function index_row\(item\)/, 'indexes buffered rows and replays checkpoints through one path');
+	assert.match(collector, /function recompute_allowlisted\(\)/, 'recomputes allowlisted counts when allowlist config changes');
+	assert.equal(/prune_counter_map|MAX_DOMAINS_HIGH|MAX_CLIENTS_HIGH/.test(collector), false, 'does not prune active domain/client counters below the buffered ring window');
 	assert.match(collector, /PENDING_TTL_S\s*=\s*10/, 'sweeps stale pending queries with TTL');
 	assert.match(collector, /checkpoint\.json/, 'checkpoints only on shutdown/EOF in tmpfs');
 	assert.match(collector, /kill_logread_child\(\)/, 'kills logread -f child on shutdown/EOF');
@@ -400,6 +405,8 @@ test('package layout, LF line endings, metadata, ACL isolation, and security con
 	assert.match(collector, /all\.config/, 'collector matches adblock-fast config section regardless of type alias');
 	assert.match(ucode, /function eui64_mac\(ip\)/, 'decodes EUI-64 IPv6 addresses to MAC');
 	assert.match(ucode, /MAX_STICKY_HIGH\s*=\s*2048[\s\S]*MAX_STICKY_LOW\s*=\s*1024/, 'bounds sticky IP-to-MAC cache with hysteresis');
+	assert.match(ucode, /Ensure IP-only devices remain filterable[\s\S]*if \(length\(d_canon\)\)/, 'includes raw IP filter target when absent from ip_map');
+	assert.match(ucode, /max_rows:\s*col\.max_rows \?\? MAX_EVENTS/, 'propagates max_rows from collector to UI');
 	assert.match(ucode, /function is_noise_row\(row\)/, 'supports hiding PTR/localhost noise rows');
 	assert.match(collector, /function is_noise_row\(row\)/, 'collector filters PTR/localhost rows server-side');
 	assert.match(ucode, /const MAX_PAGE_SIZE = 50;/, 'ucode enforces 50-row max page size');
@@ -408,7 +415,7 @@ test('package layout, LF line endings, metadata, ACL isolation, and security con
 	assert.match(collector, /hide_noise:\s*true/, 'collector exposes hide_noise query arg defaulted to true');
 	assert.equal(pkg.local.arch, 'noarch');
 	assert.equal(/^['"]require\s+view\.adblock-fast\.overview(?:\s+as\s+\S+)?['"]\s*;/m.test(fs.readFileSync(viewPath, 'utf8')), false, 'must not require view.adblock-fast.overview (LuCI loader calls new _class() triggering View.__init__)');
-	assert.equal(pkg.local.revision, 13);
+	assert.equal(pkg.local.revision, 14);
 	for (const dep of ['luci-base', 'luci-app-adblock-fast', 'rpcd-mod-ucode', 'ucode', 'ucode-mod-fs', 'ucode-mod-uci', 'ucode-mod-ubus', 'ucode-mod-uloop']) {
 		assert.match(pkg.local.depends, new RegExp(`\\b${dep}\\b`));
 	}
@@ -1084,4 +1091,274 @@ return view.extend({
 		assert.equal(out.length, 2, 'returns unmodified [statusNode, mapNode]');
 		assert.deepEqual(out[1].querySelector('.cbi-tabmenu').querySelectorAll('li').map((li) => li.textContent), ['Basic Configuration', 'Advanced Configuration', 'DNS Query Log']);
 	}
+});
+
+test('collector KPI subtitle and tooltip reflect single rolling buffered window', async () => {
+	const env = createMockDom();
+	const model = loadLuciModule(path.join(RES, 'adblock-dashboard', 'model.js'), env);
+	const requires = {
+		rpc: { declare: () => () => Promise.resolve({}) },
+		poll: { add: () => {}, remove: () => {} },
+		'adblock-dashboard.model': model
+	};
+	const dash = loadLuciModule(path.join(RES, 'adblock-dashboard', 'dashboard.js'), env, { requires });
+	const ctrl = dash.createController({
+		tagData: { devices: [] },
+		queryData: {
+			summary: { total: 10000, allowed: 5200, blocked: 4130, rewritten: 670, allowlisted: 25 },
+			top: { queries: [], blocked: [], rewritten: [], clients: [] },
+			devices: [],
+			tags: [],
+			allowlist: [],
+			meta: {
+				installed: true, enabled: true, dns: 'dnsmasq.servers', logqueries: 'extra',
+				source: 'collector', rows_buffered: 10000, max_rows: 10000,
+				log_size: 131072, log_ok: true, truncated: true, updated_at: 1700000000,
+				total_filtered: 10000, page: 1, page_size: 50, total_pages: 200
+			},
+			rows: []
+		}
+	}, { usePoll: false });
+
+	const totalCard = ctrl.root.querySelector('.abfd-kpi-total');
+	assert.equal(totalCard.querySelector('.abfd-kpi-sub').textContent, 'Latest 10,000 / 10,000 buffered queries');
+	assert.equal(/Full session/.test(ctrl.root.textContent), false);
+});
+
+function extractUcodeFn(src, fnName) {
+	const start = src.indexOf(`function ${fnName}(`);
+	assert.ok(start >= 0, `expected function ${fnName}`);
+	let i = src.indexOf('{', start);
+	assert.ok(i >= 0, `expected body for ${fnName}`);
+	let depth = 0;
+	for (; i < src.length; i++) {
+		if (src[i] === '{') depth++;
+		else if (src[i] === '}') {
+			depth--;
+			if (depth === 0) return src.slice(start, i + 1);
+		}
+	}
+	throw new Error(`Unclosed function ${fnName}`);
+}
+
+function ucodeToJs(code) {
+	return code
+		.replace(/\bfor\s*\(\s*let\s+([A-Za-z0-9_]+)\s*,\s*([A-Za-z0-9_]+)\s+in\s+([^)]+)\)/g, 'for (const [$1, $2] of Object.entries($3))')
+		.replace(/\bfor\s*\(\s*let\s+([A-Za-z0-9_]+)\s+in\s+([^)]+)\)/g, 'for (const $1 of ($2))');
+}
+
+function makeUcodeRuntime(extra = {}) {
+	return Object.assign({
+		length: (v) => (Array.isArray(v) || typeof v === 'string') ? v.length : (v && typeof v === 'object' ? Object.keys(v).length : 0),
+		lc: (s) => String(s || '').toLowerCase(),
+		trim: (s) => String(s || '').trim(),
+		index: (s, sub) => String(s || '').indexOf(sub),
+		substr: (s, start, len) => len === undefined ? String(s || '').slice(start) : String(s || '').slice(start, start + len),
+		split: (s, sep) => String(s || '').split(sep),
+		join: (sep, arr) => arr.join(sep),
+		replace: (s, re, rep) => String(s || '').replace(re, rep),
+		match: (s, re) => String(s || '').match(re),
+		push: (arr, v) => arr.push(v),
+		slice: (arr, start, end) => arr.slice(start, end),
+		sort: (arr, cmp) => arr.sort(cmp),
+		hex: (s) => parseInt(s, 16),
+		sprintf: (fmt, v) => fmt === '%x' ? Number(v).toString(16) : (fmt === '%J' ? JSON.stringify(v) : String(v)),
+		exists: (obj, k) => Object.prototype.hasOwnProperty.call(obj, k),
+		type: (v) => Array.isArray(v) ? 'array' : (v === null ? 'null' : (typeof v === 'number' ? 'int' : typeof v)),
+		time: () => 1700000100,
+		json: (s) => JSON.parse(s),
+		unlink: () => {},
+		mkdir: () => {},
+		writefile: () => 1,
+		rename: () => {},
+		readfile: () => '',
+		sweep_pending: () => {}
+	}, extra);
+}
+
+test('collector ring buffer decrement-on-evict, allowlist recompute, and checkpoint v2 stay exact', () => {
+	const collectorSrc = fs.readFileSync(path.join(PKG, 'usr', 'libexec', 'adblock-dashboard-collector'), 'utf8');
+	const fnNames = [
+		'norm_ip', 'canon_ip', 'matches_allowlist', 'is_allowlisted',
+		'dec_counter', 'evict_event', 'index_row', 'recompute_allowlisted',
+		'collect_rows_ordered', 'save_checkpoint', 'load_checkpoint', 'build_top'
+	];
+	const body = fnNames.map((n) => ucodeToJs(extractUcodeFn(collectorSrc, n))).join('\n');
+
+	const files = new Map();
+	const sandbox = makeUcodeRuntime({
+		CHECKPOINT_VER: 2,
+		CHECKPOINT_PATH: '/tmp/run/adblock-dashboard/checkpoint.json',
+		CHECKPOINT_TMP: '/tmp/run/adblock-dashboard/checkpoint.json.tmp',
+		RUN_DIR: '/tmp/run/adblock-dashboard',
+		MAX_TOP: 10,
+		MAX_CLIENTS_OUT: 256,
+		RE_IPV4: /^[0-9]{1,3}(\.[0-9]{1,3}){3}$/,
+		RE_IPV6: /^[0-9a-fA-F:]+$/,
+		RE_ZONE: /%[^%]+$/,
+		max_rows: 20,
+		local_cfg: { allowlist: ['safe.example.com'] },
+		allow_memo: {},
+		summary: { total: 0, allowed: 0, blocked: 0, rewritten: 0, allowlisted: 0 },
+		dom_map: {}, blk_map: {}, rew_map: {}, cli_map: {},
+		rows: [], row_head: 0, row_count: 0, seq: 0, updated_at: 0, detected_extra: true,
+		mkdir: () => {},
+		writefile: (p, data) => { files.set(p, data); return data.length; },
+		rename: (a, b) => { files.set(b, files.get(a)); files.delete(a); },
+		readfile: (p) => files.get(p) || '',
+		unlink: (p) => { files.delete(p); }
+	});
+
+	const api = vm.runInNewContext(
+		body + '\n;({ index_row, recompute_allowlisted, collect_rows_ordered, save_checkpoint, load_checkpoint, build_top, getState: () => ({ max_rows, summary, dom_map, blk_map, rew_map, cli_map, row_count, row_head, rows }), setAllowlist: (list) => { local_cfg = { allowlist: list }; allow_memo = {}; }, setMaxRows: (n) => { max_rows = n; } });',
+		sandbox
+	);
+
+	function assertParity() {
+		const st = api.getState();
+		const ordered = api.collect_rows_ordered();
+		assert.equal(ordered.length, st.row_count);
+		assert.ok(st.row_count <= st.max_rows);
+
+		const expSummary = { total: 0, allowed: 0, blocked: 0, rewritten: 0, allowlisted: 0 };
+		const expDom = {};
+		const expBlk = {};
+		const expRew = {};
+		const expCli = {};
+		for (const r of ordered) {
+			expSummary.total++;
+			expSummary[r.status]++;
+			if (r.allowlisted) expSummary.allowlisted++;
+			expDom[r.domain] = (expDom[r.domain] || 0) + 1;
+			if (r.status === 'blocked') expBlk[r.domain] = (expBlk[r.domain] || 0) + 1;
+			if (r.status === 'rewritten') expRew[r.domain] = (expRew[r.domain] || 0) + 1;
+			const ck = sandbox.canon_ip(r.client_ip);
+			expCli[ck] = (expCli[ck] || 0) + 1;
+		}
+
+		assert.deepEqual(JSON.parse(JSON.stringify(st.summary)), expSummary);
+		assert.deepEqual(Object.keys(st.dom_map).sort(), Object.keys(expDom).sort());
+		assert.deepEqual(Object.keys(st.blk_map).sort(), Object.keys(expBlk).sort());
+		assert.deepEqual(Object.keys(st.rew_map).sort(), Object.keys(expRew).sort());
+		assert.deepEqual(Object.keys(st.cli_map).sort(), Object.keys(expCli).sort());
+		for (const [d, n] of Object.entries(expDom)) assert.equal(st.dom_map[d].count, n);
+		for (const [d, n] of Object.entries(expBlk)) assert.equal(st.blk_map[d].count, n);
+		for (const [d, n] of Object.entries(expRew)) assert.equal(st.rew_map[d].count, n);
+		for (const [c, n] of Object.entries(expCli)) assert.equal(st.cli_map[c].total, n);
+	}
+
+	// Burst an early IPv6 device (like the reported top device) then push 120 newer queries to evict it completely.
+	for (let i = 0; i < 15; i++) {
+		api.index_row({
+			seq: i + 1, ts: '10:00:00',
+			client_ip: i % 2 === 0 ? 'fd68:83c6:15ac:0:364a:38df:238f:cf9c' : 'FD68:83C6:15AC::364A:38DF:238F:CF9C',
+			domain: 'old-ads.example.com', qtype: 'A', response: '0.0.0.0', origin: 'addnhosts',
+			status: 'blocked', allowlisted: false
+		});
+	}
+	assertParity();
+
+	const statuses = ['allowed', 'blocked', 'rewritten'];
+	for (let i = 0; i < 120; i++) {
+		const domain = i % 5 === 0 ? 'safe.example.com' : `d${i % 7}.example.com`;
+		api.index_row({
+			seq: 16 + i, ts: '10:05:00',
+			client_ip: i % 3 === 0 ? '192.168.1.10' : (i % 3 === 1 ? 'fd68::1' : 'FD68:0::0001'),
+			domain, qtype: 'A', response: '1.2.3.4', origin: 'upstream',
+			status: statuses[i % 3], allowlisted: domain === 'safe.example.com'
+		});
+		assertParity();
+	}
+
+	// Evicted device and domain must be completely gone from Top lists and maps.
+	const top = api.build_top();
+	assert.equal(top.clients.some((c) => c.ip.toLowerCase().includes('cf9c')), false);
+	assert.equal(top.blocked.some((d) => d.domain === 'old-ads.example.com'), false);
+
+	// Allowlist change recomputes row flags and summary.allowlisted accurately.
+	api.setAllowlist(['d0.example.com']);
+	api.recompute_allowlisted();
+	assertParity();
+
+	// Checkpoint v2 omits stale map fields and rebuilds cleanly when max_rows shrinks.
+	api.save_checkpoint();
+	const cp = JSON.parse(files.get('/tmp/run/adblock-dashboard/checkpoint.json'));
+	assert.equal(cp.version, 2);
+	assert.equal(cp.summary, undefined);
+	assert.equal(cp.cli_map, undefined);
+	assert.equal(cp.rows.length, 20);
+
+	api.setMaxRows(10);
+	assert.equal(api.load_checkpoint(), true);
+	assert.equal(api.getState().row_count, 10);
+	assertParity();
+
+	// Stale v1 checkpoint is rejected and discarded.
+	files.set('/tmp/run/adblock-dashboard/checkpoint.json', JSON.stringify({ version: 1, summary: { total: 545727 }, rows: [] }));
+	assert.equal(api.load_checkpoint(), false);
+	assert.equal(files.has('/tmp/run/adblock-dashboard/checkpoint.json'), false);
+});
+
+test('collect_device_filter_ips resolves unmapped IPv6 addresses and avoids empty-IP MAC collisions', () => {
+	const ucodeSrc = fs.readFileSync(path.join(PKG, 'usr', 'share', 'rpcd', 'ucode', 'luci.adblock_dashboard'), 'utf8');
+	const fnNames = ['norm_ip', 'canon_ip', 'norm_mac', 'eui64_mac', 'resolve_device', 'collect_device_filter_ips'];
+	const body = fnNames.map((n) => ucodeToJs(extractUcodeFn(ucodeSrc, n))).join('\n');
+
+	const sandbox = makeUcodeRuntime({
+		RE_IPV4: /^[0-9]{1,3}(\.[0-9]{1,3}){3}$/,
+		RE_IPV6: /^[0-9a-fA-F:]+$/,
+		RE_ZONE: /%[^%]+$/,
+		RE_MAC_COLON: /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/,
+		RE_MAC_DASH: /^[0-9a-f]{2}(-[0-9a-f]{2}){5}$/,
+		RE_MAC_DOTS: /^[0-9a-f]{4}\.[0-9a-f]{4}\.[0-9a-f]{4}$/,
+		RE_MAC_BARE: /^[0-9a-f]{12}$/,
+		RE_DASHES: /-/g,
+		RE_DOTS: /\./g,
+		RE_PAIRS: /../g,
+		sticky_ip_mac: {}
+	});
+
+	const { collect_device_filter_ips } = vm.runInNewContext(
+		body + '\n;({ collect_device_filter_ips });',
+		sandbox
+	);
+
+	const ctx = {
+		ip_map: {
+			'192.168.1.20': { ip: '192.168.1.20', name: 'TV', mac: 'aa:bb:cc:dd:ee:01', source: 'static', prio: 10 }
+		},
+		mac_name: {},
+		custom: {
+			by_mac: {},
+			by_ip: {},
+			list: [
+				{ id: 'aa:bb:cc:dd:ee:99', mac: 'aa:bb:cc:dd:ee:99', ip: '', label: 'MAC Only A', tags: ['IoT'] },
+				{ id: 'aa:bb:cc:dd:ee:88', mac: 'aa:bb:cc:dd:ee:88', ip: '192.168.1.50', label: 'Tagged B', tags: ['Kids'] }
+			]
+		}
+	};
+
+	// Unmapped IPv6 address (absent from ip_map and custom.list) must still return its canonical IP.
+	assert.deepEqual(
+		Array.from(collect_device_filter_ips(ctx, 'fd68:83c6:15ac:0:364a:38df:238f:cf9c', '')),
+		['fd68:83c6:15ac:0:364a:38df:238f:cf9c']
+	);
+	assert.deepEqual(
+		Array.from(collect_device_filter_ips(ctx, 'FD68:83C6:15AC::364A:38DF:238F:CF9C', '')),
+		['fd68:83c6:15ac:0:364a:38df:238f:cf9c']
+	);
+	// Tag filter still excludes an untagged unmapped IP.
+	assert.deepEqual(
+		Array.from(collect_device_filter_ips(ctx, 'fd68:83c6:15ac:0:364a:38df:238f:cf9c', 'Kids')),
+		[]
+	);
+	// MAC-keyed device with empty rec.ip must not falsely match another MAC lookup or leak as an IP.
+	assert.deepEqual(
+		Array.from(collect_device_filter_ips(ctx, 'aa:bb:cc:dd:ee:01', '')),
+		['192.168.1.20']
+	);
+	assert.deepEqual(
+		Array.from(collect_device_filter_ips(ctx, 'aa:bb:cc:dd:ee:99', '')),
+		[]
+	);
 });
