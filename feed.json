@@ -72,24 +72,24 @@
     {
       "name": "luci-theme-uniwrt",
       "repo": "https://github.com/ox1d3x3/uniwrt-luci",
-      "version": "v2.9.1",
+      "version": "v2.9.2",
       "assets": {
         "noarch": {
-          "file": "luci-theme-uniwrt-2.9.1-r149.apk",
+          "file": "luci-theme-uniwrt-2.9.2-r150.apk",
           "match": "luci-theme-uniwrt-[0-9.]+(?:-r[0-9]+)?[.]apk",
-          "sha256": "08104c08a82f852b8b691922351c36e9871e2587896040c15f137c398420b021"
+          "sha256": "af0c0ee0768aa9ff94adbd9c794303a22cc43cc87fbfdd91ecd63f678181ecb0"
         }
       }
     },
     {
       "name": "luci-theme-uniwrt-full",
       "repo": "https://github.com/ox1d3x3/uniwrt-luci",
-      "version": "v2.9.1",
+      "version": "v2.9.2",
       "assets": {
         "noarch": {
-          "file": "luci-theme-uniwrt-full-2.9.1-r149.apk",
+          "file": "luci-theme-uniwrt-full-2.9.2-r150.apk",
           "match": "luci-theme-uniwrt-full-[0-9.]+(?:-r[0-9]+)?[.]apk",
-          "sha256": "739e90b7ebd741f95653e6d2a72a806ae6cf84a30c5ae0019b23febc8a6562b0"
+          "sha256": "aec88b98c6a627ba8a0cf934325ddbf7da35d521d8a8b4c30aed353bc98d21f0"
         }
       }
     },
