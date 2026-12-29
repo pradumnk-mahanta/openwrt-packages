@@ -226,7 +226,7 @@
       "version": "1.0.0",
       "local": {
         "arch": "noarch",
-        "revision": 14,
+        "revision": 15,
         "url": "https://github.com/pradumnk-mahanta/openwrt-packages",
         "description": "In-memory streaming DNS stats, device-tagged logs, and default Dashboard tab for luci-app-adblock-fast",
         "depends": "luci-base luci-app-adblock-fast rpcd-mod-ucode ucode ucode-mod-fs ucode-mod-uci ucode-mod-ubus ucode-mod-uloop"

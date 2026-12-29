@@ -254,14 +254,18 @@ function createController(initial, opts) {
 	const insightsGrid = el('div', { class: 'abfd-insights-grid' }, [
 		el('div', { class: 'cbi-section-node abfd-card' }, [
 			el('div', { class: 'abfd-section-head' }, [
-				el('h3', { text: 'Top Queries' }),
+				el('span', { class: 'abfd-title-group' }, [
+					el('h3', { text: 'Top Queries' }),
+					el('span', { class: 'abfd-meta-pill', text: 'Full session' })
+				]),
 				el('div', { class: 'abfd-tab-group' }, [topTabAll, topTabBlocked, topTabRewritten])
 			]),
 			topListEl
 		]),
 		el('div', { class: 'cbi-section-node abfd-card' }, [
 			el('div', { class: 'abfd-section-head' }, [
-				el('h3', { text: 'Top Devices' })
+				el('h3', { text: 'Top Devices' }),
+				el('span', { class: 'abfd-meta-pill', text: 'Full session' })
 			]),
 			clientsListEl
 		])
@@ -384,10 +388,12 @@ function createController(initial, opts) {
 		goPage(tp);
 	} });
 
+	const tableWindowPill = el('span', { class: 'abfd-meta-pill hidden' });
 	const tableCard = el('section', { class: 'cbi-section' }, [
 		el('div', { class: 'cbi-section-node abfd-card' }, [
 			el('div', { class: 'abfd-section-head' }, [
-				el('h3', { text: 'DNS Query Log' })
+				el('h3', { text: 'DNS Query Log' }),
+				tableWindowPill
 			]),
 			el('div', { class: 'abfd-toolbar' }, [
 				el('div', { class: 'abfd-toolbar-row' }, [
@@ -621,7 +627,7 @@ function createController(initial, opts) {
 			if (meta.source === 'collector') {
 				const buffered = model.formatNumber(meta.rows_buffered || 0);
 				sourcePill.textContent = 'Collector · ' + buffered + ' rows';
-				sourcePill.setAttribute('title', 'Streaming uloop + ubus collector active (single rolling window, zero flash writes)');
+				sourcePill.setAttribute('title', 'Full-session counters with latest ' + buffered + ' searchable rows in RAM (zero flash writes)');
 			}
 			else if (meta.source === 'backfilling') {
 				sourcePill.textContent = 'Backfilling…';
@@ -712,7 +718,7 @@ function createController(initial, opts) {
 		if (meta.source === 'collector') {
 			const buffered = model.formatNumber(meta.rows_buffered || 0);
 			const cap = meta.max_rows ? (' / ' + model.formatNumber(meta.max_rows)) : '';
-			kpiTotal.subEl.textContent = 'Latest ' + buffered + cap + ' buffered queries';
+			kpiTotal.subEl.textContent = 'Full session · table keeps latest ' + buffered + cap;
 		}
 		else if (meta.source === 'backfilling')
 			kpiTotal.subEl.textContent = 'Backfilling RAM log…';
@@ -901,16 +907,76 @@ function createController(initial, opts) {
 		}
 	}
 
+	function emptyTableMessage(meta) {
+		if (meta.logqueries === 'off')
+			return 'DNS query logging is currently disabled.';
+
+		const summary = (state.data && state.data.summary) || {};
+		const buffered = Number(meta.rows_buffered) || 0;
+		const sessionTotal = Number(summary.total) || 0;
+		const dualWindow = (meta.source === 'collector' && sessionTotal > buffered);
+
+		if (dualWindow) {
+			const bufLabel = model.formatNumber(buffered);
+			const f = state.filters;
+			if (f.device) {
+				const dev = findDevice(f.device);
+				if (dev && Number(dev.total) > 0) {
+					const hasExtra = (f.status && f.status !== 'all') || f.tag || f.domain ||
+						(f.allowlist && f.allowlist !== 'all') || (f.search && f.search.trim()) || f.hide_noise;
+					return dev.name + ' has ' + model.formatNumber(dev.total) + ' queries in session; 0 ' +
+						(hasExtra ? 'matching current filters ' : '') + 'in the latest ' + bufLabel + ' buffered rows.';
+				}
+			}
+			else if (f.domain) {
+				const top = (state.data && state.data.top) || {};
+				const bucket = (f.status === 'blocked' || f.status === 'rewritten') ? (top[f.status] || []) : (top.queries || []);
+				const hit = bucket.find((item) => item && item.domain === f.domain) || (top.queries || []).find((item) => item && item.domain === f.domain);
+				if (hit && Number(hit.count) > 0) {
+					const hasExtra = (f.status && f.status !== 'all') || f.tag ||
+						(f.allowlist && f.allowlist !== 'all') || (f.search && f.search.trim()) || f.hide_noise;
+					return f.domain + ' has ' + model.formatNumber(hit.count) + ' queries in session; 0 ' +
+						(hasExtra ? 'matching current filters ' : '') + 'in the latest ' + bufLabel + ' buffered rows.';
+				}
+			}
+			else if (f.status && f.status !== 'all' && Number(summary[f.status]) > 0) {
+				return model.formatNumber(summary[f.status]) + ' ' + f.status +
+					' queries in session; 0 matching in the latest ' + bufLabel + ' buffered rows.';
+			}
+			else if (f.allowlist === 'only' && Number(summary.allowlisted) > 0) {
+				return model.formatNumber(summary.allowlisted) +
+					' allow-listed queries in session; 0 matching in the latest ' + bufLabel + ' buffered rows.';
+			}
+			return 'No DNS queries match the current search or filters in the latest ' + bufLabel + ' of ' + model.formatNumber(sessionTotal) + ' session queries.';
+		}
+
+		return 'No DNS queries match the current search or filters.';
+	}
+
 	function renderTable() {
 		const rows = (state.data && state.data.rows) || [];
 		const meta = (state.data && state.data.meta) || { total_filtered: 0, page: 1, page_size: model.PAGE_SIZE, total_pages: 1 };
+		const summary = (state.data && state.data.summary) || {};
+		const buffered = Number(meta.rows_buffered) || 0;
+		const sessionTotal = Number(summary.total) || 0;
+		const dualWindow = (meta.source === 'collector' && sessionTotal > buffered);
+
+		if (meta.source === 'collector') {
+			const cap = meta.max_rows ? (' / ' + model.formatNumber(meta.max_rows)) : '';
+			tableWindowPill.textContent = 'Latest ' + model.formatNumber(buffered) + cap + ' rows';
+			tableWindowPill.classList.remove('hidden');
+		}
+		else if (meta.source === 'fallback') {
+			tableWindowPill.textContent = 'Fallback · latest 12k lines';
+			tableWindowPill.classList.remove('hidden');
+		}
+		else {
+			tableWindowPill.classList.add('hidden');
+		}
 
 		if (!rows.length) {
-			const msg = meta.logqueries === 'off'
-				? 'DNS query logging is currently disabled.'
-				: 'No DNS queries match the current search or filters.';
 			tbody.replaceChildren(el('tr', {}, [
-				el('td', { colspan: '4', class: 'abfd-empty', text: msg })
+				el('td', { colspan: '4', class: 'abfd-empty', text: emptyTableMessage(meta) })
 			]));
 		}
 		else {
@@ -992,9 +1058,10 @@ function createController(initial, opts) {
 		const start = total ? ((page - 1) * pageSize + 1) : 0;
 		const end = Math.min(total, page * pageSize);
 
+		const winSuffix = dualWindow ? (' (in latest ' + model.formatNumber(buffered) + ' buffered)') : '';
 		rangeEl.textContent = total
-			? ('Showing ' + model.formatNumber(start) + '–' + model.formatNumber(end) + ' of ' + model.formatNumber(total) + ' queries')
-			: 'Showing 0 queries';
+			? ('Showing ' + model.formatNumber(start) + '–' + model.formatNumber(end) + ' of ' + model.formatNumber(total) + ' queries' + winSuffix)
+			: ('Showing 0 queries' + winSuffix);
 		pageInfoEl.textContent = 'Page ' + page + ' of ' + totalPages;
 		firstBtn.disabled = page <= 1;
 		prevBtn.disabled = page <= 1;
