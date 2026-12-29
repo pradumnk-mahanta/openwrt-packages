@@ -264,14 +264,19 @@ return view.extend({
 							savedTab
 						}));
 					})
-					.catch(() => ({
-						upstreamProto,
-						upstreamData,
-						dashAvailable: false,
-						dashMod: null,
-						dashInitial: null,
-						savedTab
-					}));
+					.catch((err) => {
+						if (typeof console !== 'undefined' && typeof console.error === 'function') {
+							console.error('[adblock-dashboard] failed to load dashboard tab:', err);
+						}
+						return {
+							upstreamProto,
+							upstreamData,
+							dashAvailable: false,
+							dashMod: null,
+							dashInitial: null,
+							savedTab
+						};
+					});
 			});
 		});
 	},

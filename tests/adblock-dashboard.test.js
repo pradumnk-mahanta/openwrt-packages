@@ -289,7 +289,10 @@ function loadLuciModule(filePath, env, extra = {}) {
 }
 
 test('package layout, LF line endings, metadata, ACL isolation, and security contracts', () => {
-	const menuPath = path.join(PKG, 'usr', 'share', 'luci', 'menu.d', 'luci-app-adblock-fast-dashboard.json');
+	const menuPath = path.join(PKG, 'usr', 'share', 'luci', 'menu.d', 'zz-luci-app-adblock-fast-dashboard.json');
+	const oldMenuPath = path.join(PKG, 'usr', 'share', 'luci', 'menu.d', 'luci-app-adblock-fast-dashboard.json');
+	assert.equal(fs.existsSync(oldMenuPath), false, 'must not ship menu.d filename with "-" before "." that sorts before luci-app-adblock-fast.json');
+	assert.ok(path.basename(menuPath) > 'luci-app-adblock-fast.json', 'menu.d filename must sort strictly after luci-app-adblock-fast.json in ASCII order (musl glob)');
 	const aclPath = path.join(PKG, 'usr', 'share', 'rpcd', 'acl.d', 'luci-app-adblock-fast-dashboard.json');
 	const ucodePath = path.join(PKG, 'usr', 'share', 'rpcd', 'ucode', 'luci.adblock_dashboard');
 	const initPath = path.join(PKG, 'etc', 'init.d', 'adblock-dashboard');
@@ -405,7 +408,7 @@ test('package layout, LF line endings, metadata, ACL isolation, and security con
 	assert.match(collector, /hide_noise:\s*true/, 'collector exposes hide_noise query arg defaulted to true');
 	assert.equal(pkg.local.arch, 'noarch');
 	assert.equal(/^['"]require\s+view\.adblock-fast\.overview(?:\s+as\s+\S+)?['"]\s*;/m.test(fs.readFileSync(viewPath, 'utf8')), false, 'must not require view.adblock-fast.overview (LuCI loader calls new _class() triggering View.__init__)');
-	assert.equal(pkg.local.revision, 12);
+	assert.equal(pkg.local.revision, 13);
 	for (const dep of ['luci-base', 'luci-app-adblock-fast', 'rpcd-mod-ucode', 'ucode', 'ucode-mod-fs', 'ucode-mod-uci', 'ucode-mod-ubus', 'ucode-mod-uloop']) {
 		assert.match(pkg.local.depends, new RegExp(`\\b${dep}\\b`));
 	}
