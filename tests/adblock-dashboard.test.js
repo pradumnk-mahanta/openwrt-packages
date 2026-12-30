@@ -265,8 +265,8 @@ function loadLuciModule(filePath, env, extra = {}) {
 			return requires[name];
 		},
 		requestAnimationFrame: extra.requestAnimationFrame || ((fn) => { env.rafQueue.push(fn); return env.rafQueue.length; }),
-		setTimeout: (fn) => { fn(); return 1; },
-		clearTimeout: () => {},
+		setTimeout: extra.setTimeout || ((fn) => { fn(); return 1; }),
+		clearTimeout: extra.clearTimeout || (() => {}),
 		console,
 		Math,
 		Date,
@@ -297,6 +297,7 @@ test('package layout, LF line endings, metadata, ACL isolation, and security con
 	const ucodePath = path.join(PKG, 'usr', 'share', 'rpcd', 'ucode', 'luci.adblock_dashboard');
 	const initPath = path.join(PKG, 'etc', 'init.d', 'adblock-dashboard');
 	const collectorPath = path.join(PKG, 'usr', 'libexec', 'adblock-dashboard-collector');
+	const ramWorkerPath = path.join(PKG, 'usr', 'libexec', 'adblock-dashboard-ram-search');
 	const keepPath = path.join(PKG, 'lib', 'upgrade', 'keep.d', 'luci-app-adblock-fast-dashboard');
 	const postInstallPath = path.join(ROOT, 'packages', 'luci-app-adblock-fast-dashboard.post-install');
 	const modelPath = path.join(RES, 'adblock-dashboard', 'model.js');
@@ -310,7 +311,7 @@ test('package layout, LF line endings, metadata, ACL isolation, and security con
 	const iconBlockedPath = path.join(RES, 'view', 'dashboard', 'icons', 'adblock-blocked.svg');
 
 	assert.equal(fs.existsSync(legacyViewPath), false, 'removes unused standalone view file');
-	for (const f of [menuPath, aclPath, ucodePath, initPath, collectorPath, keepPath, postInstallPath, modelPath, dashPath, cssPath, viewPath, contractScriptPath, widgetPath, iconAllowedPath, iconBlockedPath]) {
+	for (const f of [menuPath, aclPath, ucodePath, initPath, collectorPath, ramWorkerPath, keepPath, postInstallPath, modelPath, dashPath, cssPath, viewPath, contractScriptPath, widgetPath, iconAllowedPath, iconBlockedPath]) {
 		const buf = fs.readFileSync(f);
 		assert.equal(buf.includes(13), false, `${path.basename(f)} must use LF line endings`);
 	}
@@ -420,8 +421,15 @@ test('package layout, LF line endings, metadata, ACL isolation, and security con
 	assert.equal(pkg.local.arch, 'noarch');
 	assert.equal(/^['"]require\s+view\.adblock-fast\.overview(?:\s+as\s+\S+)?['"]\s*;/m.test(fs.readFileSync(viewPath, 'utf8')), false, 'must not require view.adblock-fast.overview (LuCI loader calls new _class() triggering View.__init__)');
 	assert.match(ucode, /connect\(null,\s*COLLECTOR_TIMEOUT_S\)/, 'uses short timeout on collector ubus connection so rpcd never stalls');
+	assert.match(ucode, /LC_ALL=C /, 'uses C locale grep for fast ASCII/IP scanning');
+	assert.match(ucode, /MAX_PENDING_EXTRA\s*=\s*256/, 'bounds pending_extra map in parse_dnsmasq_log');
+	assert.match(ucode, /RAM_WORKER_PATH\s*=\s*'\/usr\/libexec\/adblock-dashboard-ram-search'/, 'dispatches RAM searches to detached worker');
+	assert.match(ucode, /getenv\('ABFD_RAM_WORKER'\)\s*==\s*'1'/, 'gates synchronous full scan execution to worker env');
+	const ramWorker = fs.readFileSync(ramWorkerPath, 'utf8');
+	assert.match(ramWorker, /^#!\/usr\/bin\/env ucode\n/);
+	assert.equal(/logfacility|\/var\/log|\(\?:|\\x00/.test(ramWorker), false, 'RAM search worker stays strictly in-memory and POSIX ERE safe');
 	assert.match(collector, /let canon_ip_memo = \{\};/, 'memoizes canon_ip for fast backfill and query filtering');
-	assert.equal(pkg.local.revision, 17);
+	assert.equal(pkg.local.revision, 18);
 	for (const dep of ['luci-base', 'luci-app-adblock-fast', 'rpcd-mod-ucode', 'ucode', 'ucode-mod-fs', 'ucode-mod-uci', 'ucode-mod-ubus', 'ucode-mod-uloop']) {
 		assert.match(pkg.local.depends, new RegExp(`\\b${dep}\\b`));
 	}
@@ -1610,4 +1618,131 @@ test('on-demand full RAM log search pauses polling, paginates, exits cleanly, an
 	await flush();
 	assert.ok(ctrl2.root.querySelectorAll('.abfd-meta-pill').some((p) => p.textContent === 'Latest 40k log lines (paused)'));
 	assert.match(ctrl2.root.querySelector('tbody').textContent, /latest 40,000 log lines/);
+});
+
+test('async RAM search polls running job, displays phase/elapsed, cancels on Back to live, and surfaces worker errors', async () => {
+	const env = createMockDom();
+	const model = loadLuciModule(path.join(RES, 'adblock-dashboard', 'model.js'), env);
+	const flush = () => new Promise((r) => setImmediate(r));
+	const makeLivePayload = () => ({
+		summary: { total: 50000, allowed: 30000, blocked: 20000, rewritten: 0, allowlisted: 0 },
+		top: { queries: [], blocked: [], rewritten: [], clients: [] },
+		devices: [],
+		tags: [],
+		allowlist: [],
+		meta: {
+			installed: true, enabled: true, dns: 'dnsmasq.servers', logqueries: 'extra',
+			source: 'collector', rows_buffered: 10000, max_rows: 10000,
+			log_size: 131072, log_ok: true, truncated: true, updated_at: 1700000000,
+			total_filtered: 0, page: 1, page_size: 50, total_pages: 1
+		},
+		rows: []
+	});
+
+	const calls = [];
+	let step = 0;
+	const requires = {
+		rpc: {
+			declare: (spec) => (...args) => {
+				if (spec.method === 'tags') return Promise.resolve({ devices: [] });
+				if (spec.method === 'query') return Promise.resolve(makeLivePayload());
+				if (spec.method === 'search_ram_log') {
+					calls.push(args);
+					const cancel = Boolean(args[11]);
+					if (cancel) return Promise.resolve({ meta: { state: 'cancelled' }, rows: [] });
+					step++;
+					if (step === 1) {
+						return Promise.resolve({
+							meta: { state: 'running', job_id: '1700000001_1', phase: 'scanning', elapsed_s: 0, log_ok: true, log_size: 131072, max_results: 1000, total_filtered: 0, page: 1, page_size: 50, total_pages: 1 },
+							rows: []
+						});
+					}
+					if (step === 2) {
+						return Promise.resolve({
+							meta: { state: 'running', job_id: '1700000001_1', phase: 'parsing', elapsed_s: 2, log_ok: true, log_size: 131072, max_results: 1000, total_filtered: 0, page: 1, page_size: 50, total_pages: 1 },
+							rows: []
+						});
+					}
+					if (step === 3) {
+						return Promise.resolve({
+							meta: { state: 'done', log_ok: true, scope: 'full_ram', capped: false, max_results: 1000, updated_at: 1700000003, total_filtered: 1, page: 1, page_size: 50, total_pages: 1 },
+							rows: [{ ts: '18:01:00', device: 'TV', device_id: '192.168.1.20', ip: '192.168.1.20', source: 'ip', tags: [], domain: 'async.example.com', qtype: 'A', response: '0.0.0.0', origin: 'addnhosts', status: 'blocked', allowlisted: false }]
+						});
+					}
+					if (step === 4) {
+						return Promise.resolve({
+							meta: { state: 'running', job_id: '1700000002_2', phase: 'scanning', elapsed_s: 1, log_ok: true, log_size: 131072, max_results: 1000, total_filtered: 0, page: 1, page_size: 50, total_pages: 1 },
+							rows: []
+						});
+					}
+					return Promise.resolve({
+						meta: { state: 'error', error: 'RAM search worker exited unexpectedly.', log_ok: false, scope: 'unavailable', capped: false, max_results: 1000, total_filtered: 0, page: 1, page_size: 50, total_pages: 1 },
+						rows: []
+					});
+				}
+				return Promise.resolve({});
+			}
+		},
+		poll: { add: () => {}, remove: () => {} },
+		'adblock-dashboard.model': model
+	};
+
+	const timers = new Map();
+	let nextTimerId = 1;
+	let clearedTimers = 0;
+	const dash = loadLuciModule(path.join(RES, 'adblock-dashboard', 'dashboard.js'), env, {
+		requires,
+		setTimeout: (fn) => { const id = nextTimerId++; timers.set(id, fn); return id; },
+		clearTimeout: (id) => { if (timers.delete(id)) clearedTimers++; }
+	});
+	const runNextTimer = async () => {
+		const first = timers.entries().next();
+		assert.equal(first.done, false, 'expected a scheduled RAM poll timer');
+		const [id, fn] = first.value;
+		timers.delete(id);
+		fn();
+		await flush();
+	};
+	const ctrl = dash.createController({ tagData: { devices: [] }, queryData: makeLivePayload() }, { usePoll: false });
+
+	// Start async job -> running (scanning).
+	ctrl.root.querySelector('tbody').querySelector('button').click();
+	await flush();
+	assert.equal(calls.length, 1);
+	assert.equal(ctrl.getState().ramJobId, '1700000001_1');
+	assert.ok(ctrl.root.querySelectorAll('.abfd-meta-pill').some((p) => p.textContent === 'Searching full RAM log…'));
+
+	// First poll tick -> running (parsing, 2s).
+	await runNextTimer();
+	assert.equal(calls.length, 2);
+	assert.equal(calls[1][10], '1700000001_1');
+	assert.equal(calls[1][11], false);
+	assert.ok(ctrl.root.querySelectorAll('.abfd-meta-pill').some((p) => p.textContent === 'Parsing matches… (2s)'));
+
+	// Second poll tick -> done.
+	await runNextTimer();
+	assert.equal(calls.length, 3);
+	assert.equal(ctrl.getState().ramJobId, '');
+	assert.equal(ctrl.getState().ramLoading, false);
+	assert.match(ctrl.root.querySelector('tbody').textContent, /async\.example\.com/);
+
+	// Start a second job, then click Back to live -> clears poll timer and sends cancel=true with job_id.
+	const rescanBtn = ctrl.root.querySelectorAll('button').find((b) => b.textContent === 'Re-scan RAM log');
+	rescanBtn.click();
+	await flush();
+	assert.equal(ctrl.getState().ramJobId, '1700000002_2');
+	assert.equal(timers.size, 1);
+	ctrl.root.querySelectorAll('button').find((b) => b.textContent === 'Back to live').click();
+	await flush();
+	assert.equal(clearedTimers, 1);
+	assert.equal(timers.size, 0);
+	assert.equal(ctrl.getState().ramMode, false);
+	assert.equal(calls[calls.length - 1][10], '1700000002_2');
+	assert.equal(calls[calls.length - 1][11], true);
+
+	// Worker error state surfaces cleanly.
+	ctrl.root.querySelector('tbody').querySelector('button').click();
+	await flush();
+	assert.match(ctrl.root.querySelector('tbody').textContent, /RAM search worker exited unexpectedly\./);
+	ctrl.destroy();
 });

@@ -19,7 +19,7 @@
 'use strict';
 
 import { cursor } from 'uci';
-import { popen, readfile, stat, writefile } from 'fs';
+import { mkdir, popen, readfile, rename, stat, unlink, writefile } from 'fs';
 import { connect } from 'ubus';
 
 const COLLECTOR_OBJ = 'adblock_dashboard.collector';
@@ -27,12 +27,22 @@ const TAG_CONFIG = 'adblock-dashboard';
 const TAG_CONFIG_PATH = '/etc/config/adblock-dashboard';
 const MAX_LOG_BYTES = 2097152;
 const MAX_LOG_LINES = 12000;
-const MAX_RAM_BYTES = 2621440;
-const MAX_RAM_LINES = 20000;
+const MAX_RAM_BYTES = 1572864;
+const MAX_RAM_LINES = 8000;
 const MAX_RAM_RECENT_LINES = 40000;
 const MAX_RAM_RESULTS = 1000;
 const MAX_RAM_TERMS = 32;
 const RAM_CACHE_TTL_S = 30;
+const RAM_SEARCH_DIR = '/tmp/abfd-ram-search';
+const RAM_REQ_PATH = RAM_SEARCH_DIR + '/req.json';
+const RAM_STATUS_PATH = RAM_SEARCH_DIR + '/status.json';
+const RAM_RESULT_PATH = RAM_SEARCH_DIR + '/result.json';
+const RAM_WORKER_PID_PATH = RAM_SEARCH_DIR + '/worker.pid';
+const RAM_CMD_PID_PATH = RAM_SEARCH_DIR + '/cmd.pid';
+const RAM_WORKER_PATH = '/usr/libexec/adblock-dashboard-ram-search';
+const RAM_JOB_MAX_S = 180;
+const MAX_PENDING_EXTRA = 256;
+const MAX_PENDING_EXTRA_EVICT = 64;
 const MAX_EVENTS = 10000;
 const MAX_PENDING = 96;
 const MAX_ANSWERS = 3;
@@ -66,11 +76,13 @@ const RE_SAFE_PATH = /^\/(tmp|var)\/[A-Za-z0-9_./-]+$/;
 const RE_DNSMASQ_CONF_EXTRA = /^[ \t]*log-queries[ \t]*=[ \t]*(extra|proto)[ \t]*$/i;
 const RE_DOMAIN = /^[a-z0-9_.-]+$/;
 const RE_GREP_SAFE = /^[a-z0-9_.:\/-]+$/;
+const RE_JOB_ID = /^[0-9]+_[0-9]+$/;
 const RE_TOKEN_KV = /^(status|device|tag|ip|mac|domain|url|type|response|origin):(.+)$/;
 const RE_NEIGH6 = /^([0-9A-Fa-f:]+)[ \t]+.*lladdr[ \t]+([0-9A-Fa-f:.-]+)/;
 
 let log_cache = null;
 let ram_cache = null;
+let ram_job_seq = 0;
 let dev_cache = null;
 let ubus_conn = null;
 let tag_rev = 0;
@@ -1124,6 +1136,8 @@ function parse_dnsmasq_log(text, cfg, ctx) {
 	let created = [];
 	let blocked_domains = {};
 	let pending_extra = {};
+	let pending_extra_order = [];
+	let pending_extra_count = 0;
 	let pending_std = [];
 	let last_resolved_std = {};
 	let last_cname_std = {};
@@ -1197,6 +1211,16 @@ function parse_dnsmasq_log(text, cfg, ctx) {
 						status: null,
 						origin: ''
 					};
+					if (!exists(pending_extra, key)) {
+						push(pending_extra_order, key);
+						pending_extra_count++;
+						if (pending_extra_count > MAX_PENDING_EXTRA) {
+							for (let ei = 0; ei < MAX_PENDING_EXTRA_EVICT && length(pending_extra_order) > 0; ei++) {
+								delete pending_extra[shift(pending_extra_order)];
+								pending_extra_count--;
+							}
+						}
+					}
 					pending_extra[key] = ev;
 					push(created, ev);
 				}
@@ -1624,7 +1648,7 @@ function row_matches_token(row, token) {
 	return false;
 }
 
-function filter_rows(rows, args) {
+function prepare_filter_state(args) {
 	let status = (type(args.status) == 'string') ? lc(trim(args.status)) : 'all';
 	let device = (type(args.device) == 'string') ? lc(trim(args.device)) : '';
 	let tag = (type(args.tag) == 'string') ? lc(trim(args.tag)) : '';
@@ -1633,47 +1657,54 @@ function filter_rows(rows, args) {
 	let hide_noise = (args.hide_noise == null) ? true : !!args.hide_noise;
 	let search = (type(args.search) == 'string') ? lc(trim(args.search)) : '';
 	let tokens = length(search) ? filter(split(search, RE_SPACES), (t) => length(t) > 0) : [];
+	let pass_all = (status == 'all' || status == '') && !length(device) && !length(tag) &&
+		!length(domain) && (allowlist == 'all' || allowlist == '') && !hide_noise && !length(tokens);
+	return { status, device, tag, domain, allowlist, hide_noise, tokens, pass_all };
+}
 
-	if ((status == 'all' || status == '') && !length(device) && !length(tag) && !length(domain) && (allowlist == 'all' || allowlist == '') && !hide_noise && !length(tokens))
-		return rows;
-
-	let out = [];
-	for (let row in rows) {
-		if (status != 'all' && status != '' && row.status != status)
-			continue;
-		if (hide_noise && is_noise_row(row))
-			continue;
-		if (length(device) && lc(row.device_id) != device && lc(row.ip) != device)
-			continue;
-		if (length(tag)) {
-			let found = false;
-			for (let t in row.tags) {
-				if (lc(t) == tag) {
-					found = true;
-					break;
-				}
-			}
-			if (!found)
-				continue;
-		}
-		if (length(domain)) {
-			let dlen = length(domain);
-			if (row.domain != domain && !(length(row.domain) > dlen + 1 && substr(row.domain, length(row.domain) - dlen - 1) == '.' + domain))
-				continue;
-		}
-		if (allowlist == 'only' && !row.allowlisted)
-			continue;
-		if (allowlist == 'exclude' && row.allowlisted)
-			continue;
-
-		let ok = true;
-		for (let tok in tokens) {
-			if (!row_matches_token(row, tok)) {
-				ok = false;
+function row_matches_filter_state(row, f) {
+	if (f.pass_all)
+		return true;
+	if (f.status != 'all' && f.status != '' && row.status != f.status)
+		return false;
+	if (f.hide_noise && is_noise_row(row))
+		return false;
+	if (length(f.device) && lc(row.device_id) != f.device && lc(row.ip) != f.device)
+		return false;
+	if (length(f.tag)) {
+		let found = false;
+		for (let t in row.tags) {
+			if (lc(t) == f.tag) {
+				found = true;
 				break;
 			}
 		}
-		if (ok)
+		if (!found)
+			return false;
+	}
+	if (length(f.domain)) {
+		let dlen = length(f.domain);
+		if (row.domain != f.domain && !(length(row.domain) > dlen + 1 && substr(row.domain, length(row.domain) - dlen - 1) == '.' + f.domain))
+			return false;
+	}
+	if (f.allowlist == 'only' && !row.allowlisted)
+		return false;
+	if (f.allowlist == 'exclude' && row.allowlisted)
+		return false;
+	for (let tok in f.tokens) {
+		if (!row_matches_token(row, tok))
+			return false;
+	}
+	return true;
+}
+
+function filter_rows(rows, args) {
+	let f = prepare_filter_state(args);
+	if (f.pass_all)
+		return rows;
+	let out = [];
+	for (let row in rows) {
+		if (row_matches_filter_state(row, f))
 			push(out, row);
 	}
 	return out;
@@ -2077,7 +2108,18 @@ function build_ram_search_cmd(cfg, ctx, args, is_extra) {
 	}
 
 	if (length(terms) > 0 && !overflow && grep_bin != null) {
-		let cmd = log_bin + ' -e dnsmasq | ' + grep_bin + ' -F -i';
+		let all_ip_terms = true;
+		for (let t in terms) {
+			if (ord(t, length(t) - 1) != 47) {
+				all_ip_terms = false;
+				break;
+			}
+		}
+		// Extra-mode IP terms end in '/' (lowercase hex/digits), so we can skip
+		// logread's POSIX regex filter and BusyBox grep -i for maximum scan speed.
+		let cmd = all_ip_terms
+			? (log_bin + ' | LC_ALL=C ' + grep_bin + ' -F')
+			: (log_bin + ' | LC_ALL=C ' + grep_bin + " -F -e 'dnsmasq' | LC_ALL=C " + grep_bin + ' -F -i');
 		for (let t in terms)
 			cmd += " -e '" + t + "'";
 		if (tail_bin != null)
@@ -2094,10 +2136,86 @@ function build_ram_search_cmd(cfg, ctx, args, is_extra) {
 	};
 }
 
-function read_ram_search_log(cmd) {
+function read_json_file(path) {
+	let txt = readfile(path);
+	if (type(txt) != 'string' || !length(txt))
+		return null;
+	try {
+		return json(txt);
+	}
+	catch (e) {
+		return null;
+	}
+}
+
+function write_json_atomic(path, val) {
+	let tmp = path + '.tmp';
+	if (writefile(tmp, sprintf('%J', val)) == null)
+		return false;
+	return rename(tmp, path) != null;
+}
+
+function ensure_ram_search_dir() {
+	if (!stat(RAM_SEARCH_DIR))
+		mkdir(RAM_SEARCH_DIR, 448);
+	return stat(RAM_SEARCH_DIR) != null;
+}
+
+function pid_matches_marker(pid, marker) {
+	if (type(pid) != 'int' || pid <= 1)
+		return false;
+	let cmdline = readfile('/proc/' + pid + '/cmdline');
+	if (type(cmdline) != 'string' || !length(cmdline))
+		return false;
+	return index(cmdline, marker) >= 0;
+}
+
+function kill_pid_file(path, marker) {
+	let raw = readfile(path);
+	if (type(raw) != 'string')
+		return;
+	let pid = int(trim(raw));
+	if (!pid_matches_marker(pid, marker))
+		return;
+	let kbin = stat('/bin/kill') ? '/bin/kill' : (stat('/usr/bin/kill') ? '/usr/bin/kill' : null);
+	if (!kbin)
+		return;
+	let kp = popen(kbin + ' -TERM ' + pid + ' 2>/dev/null', 'r');
+	if (kp)
+		kp.close();
+}
+
+function cleanup_ram_job_files() {
+	unlink(RAM_CMD_PID_PATH);
+	unlink(RAM_WORKER_PID_PATH);
+	unlink(RAM_STATUS_PATH);
+	unlink(RAM_RESULT_PATH);
+	unlink(RAM_REQ_PATH);
+}
+
+function cancel_ram_job(job_id) {
+	let req = read_json_file(RAM_REQ_PATH);
+	if (length(job_id) > 0 && req && req.job_id != job_id)
+		return;
+	// Remove req.json first so a finishing worker sees ownership changed and skips writing result.json.
+	unlink(RAM_REQ_PATH);
+	kill_pid_file(RAM_CMD_PID_PATH, 'logread');
+	kill_pid_file(RAM_WORKER_PID_PATH, 'adblock-dashboard-ram-search');
+	cleanup_ram_job_files();
+}
+
+function wrap_worker_cmd(cmd) {
+	let bar = index(cmd, ' | ');
+	let head = (bar >= 0) ? substr(cmd, 0, bar) : cmd;
+	let tail = (bar >= 0) ? substr(cmd, bar) : '';
+	return '{ ' + head + ' & echo $! > ' + RAM_CMD_PID_PATH + '; wait $!; }' + tail;
+}
+
+function read_ram_search_log(cmd, job_meta) {
 	if (!cmd)
 		return { ok: true, text: '', truncated: false };
-	let p = popen(cmd, 'r');
+	let run_cmd = job_meta ? wrap_worker_cmd(cmd) : cmd;
+	let p = popen(run_cmd, 'r');
 	if (!p)
 		return { ok: false, text: '', truncated: false };
 
@@ -2117,6 +2235,19 @@ function read_ram_search_log(cmd) {
 		}
 	}
 	p.close();
+	if (job_meta) {
+		unlink(RAM_CMD_PID_PATH);
+		let cur = read_json_file(RAM_REQ_PATH);
+		if (cur && cur.job_id == job_meta.job_id) {
+			write_json_atomic(RAM_STATUS_PATH, {
+				job_id: job_meta.job_id,
+				sig: job_meta.sig,
+				state: 'running',
+				phase: 'parsing',
+				started_at: job_meta.started_at
+			});
+		}
+	}
 
 	let buf = length(chunks) ? join('', chunks) : '';
 	if (length(buf) > MAX_RAM_BYTES) {
@@ -2131,8 +2262,7 @@ function read_ram_search_log(cmd) {
 	return { ok: true, text: buf, truncated };
 }
 
-function run_ram_log_search(args, cfg, ctx) {
-	let now = now_sec();
+function ram_search_sig(args, cfg) {
 	let status = (type(args.status) == 'string') ? lc(trim(args.status)) : 'all';
 	let device = (type(args.device) == 'string') ? lc(trim(args.device)) : '';
 	let tag = (type(args.tag) == 'string') ? lc(trim(args.tag)) : '';
@@ -2141,7 +2271,12 @@ function run_ram_log_search(args, cfg, ctx) {
 	let hide_noise = (args.hide_noise == null) ? true : !!args.hide_noise;
 	let search = (type(args.search) == 'string') ? lc(trim(args.search)) : '';
 	let allow_sig = join(',', cfg.allowed_domain);
-	let sig = join('\n', [ status, device, tag, domain, allowlist, hide_noise ? '1' : '0', search, allow_sig, '' + tag_rev ]);
+	return join('\n', [ status, device, tag, domain, allowlist, hide_noise ? '1' : '0', search, allow_sig, '' + tag_rev ]);
+}
+
+function run_ram_log_search(args, cfg, ctx) {
+	let now = now_sec();
+	let sig = ram_search_sig(args, cfg);
 
 	if (!args.force && ram_cache && ram_cache.sig === sig && now >= ram_cache.at && now - ram_cache.at < RAM_CACHE_TTL_S)
 		return ram_cache.data;
@@ -2173,17 +2308,33 @@ function run_ram_log_search(args, cfg, ctx) {
 		return empty_data;
 	}
 
-	let raw = read_ram_search_log(plan.cmd);
+	let job_meta = null;
+	if (getenv('ABFD_RAM_WORKER') == '1') {
+		let req = read_json_file(RAM_REQ_PATH);
+		if (req && match(req.job_id ?? '', RE_JOB_ID)) {
+			job_meta = {
+				job_id: req.job_id,
+				sig: req.sig ?? sig,
+				started_at: (type(req.started_at) == 'int' && req.started_at > 0) ? req.started_at : now
+			};
+		}
+	}
+
+	let raw = read_ram_search_log(plan.cmd, job_meta);
 	let parsed = raw.ok ? parse_dnsmasq_log(raw.text, cfg, ctx) : { events: [], detected_extra: false };
+	let fstate = prepare_filter_state(args);
 	let dev_memo = {};
-	let rows = [];
+	let filtered = [];
+	let hit_result_cap = false;
+
+	// parsed.events is newest-first; stop resolving/filtering once we exceed MAX_RAM_RESULTS.
 	for (let ev in parsed.events) {
 		let dev = dev_memo[ev.client_ip];
 		if (!dev) {
 			dev = resolve_device(ev.client_ip, ctx);
 			dev_memo[ev.client_ip] = dev;
 		}
-		push(rows, {
+		let row = {
 			ts: ev.ts,
 			device: dev.name,
 			device_id: dev.id,
@@ -2198,17 +2349,21 @@ function run_ram_log_search(args, cfg, ctx) {
 			origin: ev.origin,
 			status: ev.status,
 			allowlisted: ev.allowlisted
-		});
+		};
+		if (!row_matches_filter_state(row, fstate))
+			continue;
+		if (length(filtered) >= MAX_RAM_RESULTS) {
+			hit_result_cap = true;
+			break;
+		}
+		push(filtered, row);
 	}
 
-	let filtered = filter_rows(rows, args);
 	let line_count = (raw.ok && length(raw.text) > 0)
 		? (length(split(raw.text, '\n')) - (ord(raw.text, length(raw.text) - 1) == 10 ? 1 : 0))
 		: 0;
-	let capped = raw.truncated || length(parsed.events) >= MAX_EVENTS || length(filtered) > MAX_RAM_RESULTS ||
+	let capped = raw.truncated || length(parsed.events) >= MAX_EVENTS || hit_result_cap ||
 		(plan.scope == 'full_ram' && line_count >= MAX_RAM_LINES);
-	if (length(filtered) > MAX_RAM_RESULTS)
-		filtered = slice(filtered, 0, MAX_RAM_RESULTS);
 
 	let data = {
 		log_ok: raw.ok,
@@ -2220,6 +2375,118 @@ function run_ram_log_search(args, cfg, ctx) {
 	};
 	ram_cache = { at: now, sig, data };
 	return data;
+}
+
+function format_ram_page(res, cfg, page, page_size) {
+	let rows = (type(res.rows) == 'array') ? res.rows : [];
+	let total_filtered = length(rows);
+	let total_pages = max(1, int((total_filtered + page_size - 1) / page_size));
+	if (page > total_pages)
+		page = total_pages;
+	let start = (page - 1) * page_size;
+	let page_rows = slice(rows, start, start + page_size);
+	return {
+		meta: {
+			state: 'done',
+			log_ok: res.log_ok,
+			logqueries: res.logqueries,
+			log_size: cfg.log_size,
+			scope: res.scope,
+			capped: res.capped,
+			max_results: MAX_RAM_RESULTS,
+			updated_at: res.scanned_at,
+			total_filtered,
+			page,
+			page_size,
+			total_pages
+		},
+		rows: page_rows
+	};
+}
+
+function ram_running_resp(job_id, phase, started_at, cfg, page, page_size) {
+	let now = now_sec();
+	return {
+		meta: {
+			state: 'running',
+			job_id,
+			phase: length(phase) ? phase : 'scanning',
+			elapsed_s: max(0, now - started_at),
+			log_ok: true,
+			log_size: cfg.log_size,
+			max_results: MAX_RAM_RESULTS,
+			total_filtered: 0,
+			page,
+			page_size,
+			total_pages: 1
+		},
+		rows: []
+	};
+}
+
+function ram_error_resp(err_msg, cfg, page, page_size) {
+	return {
+		meta: {
+			state: 'error',
+			error: err_msg,
+			log_ok: false,
+			log_size: cfg.log_size,
+			scope: 'unavailable',
+			capped: false,
+			max_results: MAX_RAM_RESULTS,
+			updated_at: time(),
+			total_filtered: 0,
+			page,
+			page_size,
+			total_pages: 1
+		},
+		rows: []
+	};
+}
+
+function worker_is_alive(job_id) {
+	let req = read_json_file(RAM_REQ_PATH);
+	if (!req || req.job_id != job_id)
+		return false;
+	let wp = readfile(RAM_WORKER_PID_PATH);
+	if (type(wp) != 'string')
+		return false;
+	return pid_matches_marker(int(trim(wp)), 'adblock-dashboard-ram-search');
+}
+
+function start_ram_job(args, sig, cfg, page, page_size) {
+	if (!ensure_ram_search_dir())
+		return ram_error_resp('Unable to create RAM search temp directory.', cfg, page, page_size);
+	cancel_ram_job('');
+	let now = now_sec();
+	let job_id = sprintf('%d_%d', now, ++ram_job_seq);
+	let clean_args = {
+		search: (type(args.search) == 'string') ? args.search : '',
+		status: (type(args.status) == 'string') ? args.status : 'all',
+		device: (type(args.device) == 'string') ? args.device : '',
+		tag: (type(args.tag) == 'string') ? args.tag : '',
+		domain: (type(args.domain) == 'string') ? args.domain : '',
+		allowlist: (type(args.allowlist) == 'string') ? args.allowlist : 'all',
+		hide_noise: (args.hide_noise == null) ? true : !!args.hide_noise,
+		force: true
+	};
+	if (!write_json_atomic(RAM_REQ_PATH, { job_id, sig, started_at: now, args: clean_args }))
+		return ram_error_resp('Unable to persist RAM search request.', cfg, page, page_size);
+	write_json_atomic(RAM_STATUS_PATH, { job_id, sig, state: 'running', phase: 'scanning', started_at: now });
+
+	let nbin = stat('/usr/bin/nice') ? '/usr/bin/nice' : (stat('/bin/nice') ? '/bin/nice' : null);
+	let exec_cmd = 'ABFD_RAM_WORKER=1 ' + (nbin ? (nbin + ' -n 19 ') : '') + RAM_WORKER_PATH + ' ' + job_id + ' </dev/null >/dev/null 2>&1 & echo $!';
+	let lp = popen(exec_cmd, 'r');
+	if (!lp) {
+		cleanup_ram_job_files();
+		return ram_error_resp('Unable to launch RAM search worker.', cfg, page, page_size);
+	}
+	let pid_txt = lp.read('all');
+	lp.close();
+	let pid = (type(pid_txt) == 'string') ? int(trim(pid_txt)) : 0;
+	if (pid > 1)
+		writefile(RAM_WORKER_PID_PATH, '' + pid + '\n');
+	return ram_running_resp(job_id, 'scanning', now, cfg, page, page_size);
 }
 
 const methods = {
@@ -2370,7 +2637,9 @@ const methods = {
 			domain: '',
 			allowlist: 'all',
 			hide_noise: true,
-			force: false
+			force: false,
+			job_id: '',
+			cancel: false
 		},
 		call: function(req) {
 			let args = req.args ?? {};
@@ -2378,33 +2647,113 @@ const methods = {
 			if (page_size < 1 || page_size > MAX_PAGE_SIZE)
 				page_size = MAX_PAGE_SIZE;
 			let page = (type(args.page) == 'int' && args.page >= 1) ? args.page : 1;
-
+			let is_worker = (getenv('ABFD_RAM_WORKER') == '1');
 			let cfg = load_adblock_config();
-			let ctx = load_device_context(false);
-			let res = run_ram_log_search(args, cfg, ctx);
-			let total_filtered = length(res.rows);
-			let total_pages = max(1, int((total_filtered + page_size - 1) / page_size));
-			if (page > total_pages)
-				page = total_pages;
-			let start = (page - 1) * page_size;
-			let page_rows = slice(res.rows, start, start + page_size);
 
-			return {
-				meta: {
-					log_ok: res.log_ok,
-					logqueries: res.logqueries,
-					log_size: cfg.log_size,
-					scope: res.scope,
-					capped: res.capped,
-					max_results: MAX_RAM_RESULTS,
-					updated_at: res.scanned_at,
-					total_filtered,
-					page,
-					page_size,
-					total_pages
-				},
-				rows: page_rows
-			};
+			if (is_worker) {
+				let ctx = load_device_context(false);
+				let res = run_ram_log_search(args, cfg, ctx);
+				return {
+					meta: {
+						state: 'done',
+						log_ok: res.log_ok,
+						logqueries: res.logqueries,
+						log_size: cfg.log_size,
+						scope: res.scope,
+						capped: res.capped,
+						max_results: MAX_RAM_RESULTS,
+						updated_at: res.scanned_at
+					},
+					rows: res.rows
+				};
+			}
+
+			let req_job_id = (type(args.job_id) == 'string' && match(trim(args.job_id), RE_JOB_ID)) ? trim(args.job_id) : '';
+			if (args.cancel) {
+				cancel_ram_job(req_job_id);
+				return {
+					meta: {
+						state: 'cancelled',
+						log_ok: true,
+						log_size: cfg.log_size,
+						max_results: MAX_RAM_RESULTS,
+						total_filtered: 0,
+						page: 1,
+						page_size,
+						total_pages: 1
+					},
+					rows: []
+				};
+			}
+
+			if (!stat(RAM_WORKER_PATH)) {
+				let ctx = load_device_context(false);
+				let res = run_ram_log_search(args, cfg, ctx);
+				return format_ram_page(res, cfg, page, page_size);
+			}
+
+			let now = now_sec();
+			let sig = ram_search_sig(args, cfg);
+			if (!args.force && ram_cache && ram_cache.sig === sig && now >= ram_cache.at && now - ram_cache.at < RAM_CACHE_TTL_S)
+				return format_ram_page(ram_cache.data, cfg, page, page_size);
+
+			let result = read_json_file(RAM_RESULT_PATH);
+			if (result && ((length(req_job_id) > 0 && result.job_id == req_job_id) || (!length(req_job_id) && !args.force && result.sig === sig))) {
+				cleanup_ram_job_files();
+				if (result.state == 'done' && type(result.meta) == 'object' && type(result.rows) == 'array') {
+					let done_data = {
+						log_ok: result.meta.log_ok !== false,
+						scope: result.meta.scope ?? 'full_ram',
+						logqueries: result.meta.logqueries ?? cfg.logqueries_cfg,
+						capped: !!result.meta.capped,
+						scanned_at: result.meta.updated_at ?? time(),
+						rows: result.rows
+					};
+					ram_cache = { at: now, sig: result.sig ?? sig, data: done_data };
+					return format_ram_page(done_data, cfg, page, page_size);
+				}
+				return ram_error_resp(result.error ?? 'RAM search failed.', cfg, page, page_size);
+			}
+
+			let status = read_json_file(RAM_STATUS_PATH);
+			if (status && match(status.job_id ?? '', RE_JOB_ID)) {
+				let started_at = (type(status.started_at) == 'int' && status.started_at > 0) ? status.started_at : now;
+				let same_job = (length(req_job_id) > 0 && status.job_id == req_job_id) ||
+					(!length(req_job_id) && !args.force && status.sig === sig);
+				if (same_job) {
+					if (now - started_at > RAM_JOB_MAX_S) {
+						cancel_ram_job(status.job_id);
+						return ram_error_resp('RAM log search exceeded ' + RAM_JOB_MAX_S + 's limit.', cfg, page, page_size);
+					}
+					if (worker_is_alive(status.job_id))
+						return ram_running_resp(status.job_id, status.phase ?? 'scanning', started_at, cfg, page, page_size);
+					// Check result.json one more time in case worker exited right after writing it.
+					let late = read_json_file(RAM_RESULT_PATH);
+					if (late && late.job_id == status.job_id) {
+						cleanup_ram_job_files();
+						if (late.state == 'done' && type(late.meta) == 'object' && type(late.rows) == 'array') {
+							let done_data = {
+								log_ok: late.meta.log_ok !== false,
+								scope: late.meta.scope ?? 'full_ram',
+								logqueries: late.meta.logqueries ?? cfg.logqueries_cfg,
+								capped: !!late.meta.capped,
+								scanned_at: late.meta.updated_at ?? time(),
+								rows: late.rows
+							};
+							ram_cache = { at: now, sig: late.sig ?? sig, data: done_data };
+							return format_ram_page(done_data, cfg, page, page_size);
+						}
+						return ram_error_resp(late.error ?? 'RAM search failed.', cfg, page, page_size);
+					}
+					cleanup_ram_job_files();
+					return ram_error_resp('RAM search worker exited unexpectedly.', cfg, page, page_size);
+				}
+			}
+
+			if (length(req_job_id) > 0)
+				return ram_error_resp('RAM search job is no longer running.', cfg, page, page_size);
+
+			return start_ram_job(args, sig, cfg, page, page_size);
 		}
 	},
 

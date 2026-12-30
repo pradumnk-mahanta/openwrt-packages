@@ -32,7 +32,7 @@ const callQuery = rpc.declare({
 const callSearchRamLog = rpc.declare({
 	object: 'luci.adblock_dashboard',
 	method: 'search_ram_log',
-	params: ['page', 'page_size', 'search', 'status', 'device', 'tag', 'domain', 'allowlist', 'hide_noise', 'force'],
+	params: ['page', 'page_size', 'search', 'status', 'device', 'tag', 'domain', 'allowlist', 'hide_noise', 'force', 'job_id', 'cancel'],
 	expect: { '': {} }
 });
 
@@ -150,7 +150,9 @@ function fetchRamSearch(params) {
 		p.domain || '',
 		p.allowlist || 'all',
 		p.hide_noise === undefined ? true : !!p.hide_noise,
-		!!p.force
+		!!p.force,
+		p.job_id || '',
+		!!p.cancel
 	)).then(
 		(res) => {
 			if (!res || typeof res !== 'object' || !res.meta) {
@@ -160,6 +162,16 @@ function fetchRamSearch(params) {
 		},
 		(err) => ({ data: null, error: (err && (err.message || String(err))) || 'Full RAM log search failed' })
 	);
+}
+
+function cancelRamJob(jobId) {
+	if (!jobId) return;
+	try {
+		Promise.resolve().then(() => callSearchRamLog(
+			1, model.PAGE_SIZE, '', 'all', '', '', '', 'all', true, false, jobId, true
+		)).catch(() => {});
+	}
+	catch (_e) {}
 }
 
 function fetchInitial() {
@@ -204,6 +216,10 @@ function createController(initial, opts) {
 		ramError: null,
 		ramPage: 1,
 		ramReqSeq: 0,
+		ramJobId: '',
+		ramPhase: '',
+		ramElapsed: 0,
+		ramPollTimer: null,
 		destroyed: false,
 		wasConnected: false,
 		reqSeq: 0,
@@ -665,32 +681,82 @@ function createController(initial, opts) {
 		);
 	}
 
+	function clearRamPollTimer() {
+		if (state.ramPollTimer) {
+			clearTimeout(state.ramPollTimer);
+			state.ramPollTimer = null;
+		}
+	}
+
 	function exitRamMode() {
+		clearRamPollTimer();
+		const activeJob = state.ramJobId;
+		state.ramJobId = '';
+		state.ramPhase = '';
+		state.ramElapsed = 0;
 		state.ramReqSeq++;
 		state.ramMode = false;
 		state.ramLoading = false;
 		state.ramData = null;
 		state.ramError = null;
 		state.ramPage = 1;
+		if (activeJob)
+			cancelRamJob(activeJob);
 	}
 
 	function runRamSearch(opts) {
 		if (state.destroyed) return Promise.resolve();
 		const o = opts || {};
 		const page = Math.max(1, Number(o.page) || 1);
+		const pollJobId = o.job_id || '';
+		clearRamPollTimer();
+		if (!pollJobId && state.ramJobId) {
+			cancelRamJob(state.ramJobId);
+			state.ramJobId = '';
+		}
 		const seq = ++state.ramReqSeq;
 		state.ramMode = true;
 		state.ramLoading = true;
 		state.ramError = null;
 		state.ramPage = page;
+		if (!pollJobId) {
+			state.ramPhase = 'scanning';
+			state.ramElapsed = 0;
+		}
 		renderTable();
-		return fetchRamSearch(Object.assign({}, state.filters, { page, force: !!o.force })).then((res) => {
+		return fetchRamSearch(Object.assign({}, state.filters, {
+			page,
+			force: !!o.force,
+			job_id: pollJobId,
+			cancel: false
+		})).then((res) => {
 			if (state.destroyed || seq !== state.ramReqSeq) return;
+			const meta = res && res.data && res.data.meta;
+			if (meta && meta.state === 'running' && meta.job_id) {
+				state.ramLoading = true;
+				state.ramJobId = meta.job_id;
+				state.ramPhase = meta.phase || 'scanning';
+				state.ramElapsed = Number(meta.elapsed_s) || 0;
+				state.ramError = null;
+				renderTable();
+				state.ramPollTimer = setTimeout(() => {
+					state.ramPollTimer = null;
+					if (state.destroyed || seq !== state.ramReqSeq || !state.ramMode) return;
+					runRamSearch({ page, force: false, job_id: meta.job_id });
+				}, 1000);
+				return;
+			}
 			state.ramLoading = false;
-			if (res && res.data) {
+			state.ramJobId = '';
+			state.ramPhase = '';
+			state.ramElapsed = 0;
+			if (meta && meta.state === 'error') {
+				state.ramError = meta.error || 'Full RAM log search failed.';
+			}
+			else if (res && res.data) {
 				state.ramData = res.data;
 				state.ramError = null;
-				if (res.data.meta && res.data.meta.page) state.ramPage = res.data.meta.page;
+				if (meta && meta.page) state.ramPage = meta.page;
 			}
 			else {
 				state.ramError = (res && res.error) || 'Full RAM log search failed.';
@@ -1074,7 +1140,8 @@ function createController(initial, opts) {
 			tableWindowPill.classList.remove('hidden');
 			tableWindowPill.classList.add('is-info');
 			if (state.ramLoading) {
-				tableWindowPill.textContent = 'Searching full RAM log…';
+				const phaseLabel = state.ramPhase === 'parsing' ? 'Parsing matches…' : 'Searching full RAM log…';
+				tableWindowPill.textContent = state.ramElapsed > 0 ? (phaseLabel + ' (' + state.ramElapsed + 's)') : phaseLabel;
 			}
 			else if (ramMeta.scope === 'recent_40k') {
 				tableWindowPill.textContent = 'Latest 40k log lines (paused)';
@@ -1113,8 +1180,12 @@ function createController(initial, opts) {
 		}
 
 		if (isRam && state.ramLoading && !rows.length) {
+			const phaseDesc = state.ramPhase === 'parsing'
+				? 'Parsing matched DNS log lines'
+				: 'Searching full in-memory dnsmasq log';
+			const suffix = state.ramElapsed > 0 ? (' (' + state.ramElapsed + 's)') : '';
 			tbody.replaceChildren(el('tr', {}, [
-				el('td', { colspan: '4', class: 'abfd-empty', text: 'Searching full in-memory dnsmasq log…' })
+				el('td', { colspan: '4', class: 'abfd-empty', text: phaseDesc + '…' + suffix + ' — live refresh paused. Click Back to live to cancel.' })
 			]));
 		}
 		else if (isRam && state.ramError) {
@@ -1436,6 +1507,12 @@ function createController(initial, opts) {
 	function destroy() {
 		if (state.destroyed) return;
 		state.destroyed = true;
+		clearRamPollTimer();
+		if (state.ramJobId) {
+			const jid = state.ramJobId;
+			state.ramJobId = '';
+			cancelRamJob(jid);
+		}
 		if (state.searchTimer) {
 			clearTimeout(state.searchTimer);
 			state.searchTimer = null;
