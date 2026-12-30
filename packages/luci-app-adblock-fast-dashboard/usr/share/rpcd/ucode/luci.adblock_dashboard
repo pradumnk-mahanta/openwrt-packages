@@ -6,6 +6,7 @@
 //   stats              - lightweight total counts (collector ubus first, bounded -l 12000 fallback)
 //   query              - 50-row paginated query log + summary + top-N + devices + tags
 //                        (collector ubus first with retroactive device/tag resolution; bounded fallback)
+//   search_ram_log     - on-demand bounded search across full in-memory logread ring buffer (grep pre-filter)
 //   tags               - custom device tag/label overrides from /etc/config/adblock-dashboard
 //   set_device_tags    - write isolated custom label/tags to /etc/config/adblock-dashboard
 //   delete_device_tags - delete custom label/tags section from /etc/config/adblock-dashboard
@@ -26,6 +27,12 @@ const TAG_CONFIG = 'adblock-dashboard';
 const TAG_CONFIG_PATH = '/etc/config/adblock-dashboard';
 const MAX_LOG_BYTES = 2097152;
 const MAX_LOG_LINES = 12000;
+const MAX_RAM_BYTES = 2621440;
+const MAX_RAM_LINES = 20000;
+const MAX_RAM_RECENT_LINES = 40000;
+const MAX_RAM_RESULTS = 1000;
+const MAX_RAM_TERMS = 32;
+const RAM_CACHE_TTL_S = 30;
 const MAX_EVENTS = 10000;
 const MAX_PENDING = 96;
 const MAX_ANSWERS = 3;
@@ -58,10 +65,12 @@ const RE_TAG = /^[A-Za-z0-9 _.-]{1,24}$/;
 const RE_SAFE_PATH = /^\/(tmp|var)\/[A-Za-z0-9_./-]+$/;
 const RE_DNSMASQ_CONF_EXTRA = /^[ \t]*log-queries[ \t]*=[ \t]*(extra|proto)[ \t]*$/i;
 const RE_DOMAIN = /^[a-z0-9_.-]+$/;
+const RE_GREP_SAFE = /^[a-z0-9_.:\/-]+$/;
 const RE_TOKEN_KV = /^(status|device|tag|ip|mac|domain|url|type|response|origin):(.+)$/;
 const RE_NEIGH6 = /^([0-9A-Fa-f:]+)[ \t]+.*lladdr[ \t]+([0-9A-Fa-f:.-]+)/;
 
 let log_cache = null;
+let ram_cache = null;
 let dev_cache = null;
 let ubus_conn = null;
 let tag_rev = 0;
@@ -149,6 +158,41 @@ function canon_ip(v) {
 	for (let h in right)
 		push(parts, sprintf('%x', hex(h)));
 	return join(':', parts);
+}
+
+function compress_ip(v) {
+	let ck = canon_ip(v);
+	if (!length(ck) || index(ck, ':') < 0)
+		return ck;
+	let parts = split(ck, ':');
+	if (length(parts) != 8)
+		return ck;
+	let best_start = -1, best_len = 0;
+	let cur_start = -1, cur_len = 0;
+	for (let i = 0; i < 8; i++) {
+		if (parts[i] == '0') {
+			if (cur_start < 0) {
+				cur_start = i;
+				cur_len = 1;
+			}
+			else {
+				cur_len++;
+			}
+			if (cur_len > best_len) {
+				best_start = cur_start;
+				best_len = cur_len;
+			}
+		}
+		else {
+			cur_start = -1;
+			cur_len = 0;
+		}
+	}
+	if (best_len < 2)
+		return ck;
+	let left = (best_start > 0) ? join(':', slice(parts, 0, best_start)) : '';
+	let right = (best_start + best_len < 8) ? join(':', slice(parts, best_start + best_len)) : '';
+	return left + '::' + right;
 }
 
 function norm_mac(v) {
@@ -1917,6 +1961,267 @@ function merge_collector_response(col, cfg, ctx) {
 	};
 }
 
+function is_safe_grep_term(v) {
+	if (type(v) != 'string')
+		return false;
+	let n = length(v);
+	if (n < 1 || n > 128 || ord(v, 0) == 45)
+		return false;
+	return match(v, RE_GREP_SAFE) != null;
+}
+
+function build_ram_search_cmd(cfg, ctx, args, is_extra) {
+	let log_bin = stat('/sbin/logread') ? '/sbin/logread' : (stat('/usr/sbin/logread') ? '/usr/sbin/logread' : null);
+	if (!log_bin)
+		return { ok: false, cmd: null, scope: 'unavailable', terms: [], empty_match: false };
+
+	let grep_bin = stat('/bin/grep') ? '/bin/grep' : (stat('/usr/bin/grep') ? '/usr/bin/grep' : null);
+	let tail_bin = stat('/usr/bin/tail') ? '/usr/bin/tail' : (stat('/bin/tail') ? '/bin/tail' : null);
+
+	let device = (type(args.device) == 'string') ? trim(args.device) : '';
+	let tag = (type(args.tag) == 'string') ? trim(args.tag) : '';
+	let domain = (type(args.domain) == 'string') ? norm_domain(args.domain) : '';
+	let allowlist = (type(args.allowlist) == 'string') ? lc(trim(args.allowlist)) : 'all';
+	let search = (type(args.search) == 'string') ? lc(trim(args.search)) : '';
+
+	let terms = [];
+	let seen = {};
+	let overflow = false;
+
+	function add_term(raw) {
+		if (type(raw) != 'string')
+			return;
+		let t = lc(trim(raw));
+		if (!is_safe_grep_term(t))
+			return;
+		if (seen[t])
+			return;
+		if (length(terms) >= MAX_RAM_TERMS) {
+			overflow = true;
+			return;
+		}
+		seen[t] = true;
+		push(terms, t);
+	}
+
+	function add_ip_terms(ip) {
+		let nip = norm_ip(ip);
+		if (!length(nip) || length(norm_mac(nip)))
+			return;
+		let ck = canon_ip(nip);
+		let comp = compress_ip(ck);
+		let suf = is_extra ? '/' : '';
+		add_term(nip + suf);
+		add_term(ck + suf);
+		add_term(comp + suf);
+	}
+
+	if (length(device) > 0 || length(tag) > 0) {
+		let fips = collect_device_filter_ips(ctx, device, tag);
+		if (!length(fips))
+			return { ok: true, cmd: null, scope: 'full_ram', terms: [], empty_match: true };
+		for (let ip in fips)
+			add_ip_terms(ip);
+	}
+	else if (length(domain) > 0) {
+		add_term(domain);
+	}
+	else if (length(search) > 0) {
+		let best = '';
+		let tok_ip_list = [];
+		for (let tok in split(search, RE_SPACES)) {
+			if (!length(tok))
+				continue;
+			let m = match(tok, RE_TOKEN_KV);
+			let kind = m ? m[1] : '';
+			let val = m ? m[2] : tok;
+			if (kind == 'ip' || kind == 'domain' || kind == 'url' || kind == 'response') {
+				if (length(val) >= 2 && is_safe_grep_term(val) && length(val) > length(best))
+					best = val;
+			}
+			else if (kind == 'device' || kind == 'tag' || kind == 'mac') {
+				let tip_map = build_token_ips(ctx, tok);
+				let matched = tip_map[tok];
+				if (type(matched) == 'object') {
+					for (let ck in matched)
+						push(tok_ip_list, ck);
+				}
+			}
+			else if (!length(kind)) {
+				if (index(val, '.') >= 0 && length(val) >= 2 && is_safe_grep_term(val) && length(val) > length(best)) {
+					best = val;
+				}
+				else {
+					let tip_map = build_token_ips(ctx, tok);
+					let matched = tip_map[tok];
+					if (type(matched) == 'object' && length(matched) > 0 && length(tok_ip_list) == 0) {
+						for (let ck in matched)
+							push(tok_ip_list, ck);
+					}
+					else if (length(val) >= 2 && is_safe_grep_term(val) && length(val) > length(best)) {
+						best = val;
+					}
+				}
+			}
+		}
+		if (length(best) >= 2)
+			add_term(best);
+		else if (length(tok_ip_list) > 0) {
+			for (let ck in tok_ip_list)
+				add_ip_terms(ck);
+		}
+	}
+	else if (allowlist == 'only' && length(cfg.allowed_domain) > 0 && length(cfg.allowed_domain) <= MAX_RAM_TERMS) {
+		for (let d in cfg.allowed_domain)
+			add_term(d);
+	}
+
+	if (length(terms) > 0 && !overflow && grep_bin != null) {
+		let cmd = log_bin + ' -e dnsmasq | ' + grep_bin + ' -F -i';
+		for (let t in terms)
+			cmd += " -e '" + t + "'";
+		if (tail_bin != null)
+			cmd += ' | ' + tail_bin + ' -n ' + MAX_RAM_LINES;
+		return { ok: true, cmd, scope: 'full_ram', terms, empty_match: false };
+	}
+
+	return {
+		ok: true,
+		cmd: log_bin + ' -l ' + MAX_RAM_RECENT_LINES + ' -e dnsmasq',
+		scope: 'recent_40k',
+		terms: [],
+		empty_match: false
+	};
+}
+
+function read_ram_search_log(cmd) {
+	if (!cmd)
+		return { ok: true, text: '', truncated: false };
+	let p = popen(cmd, 'r');
+	if (!p)
+		return { ok: false, text: '', truncated: false };
+
+	let chunks = [];
+	let buf_bytes = 0;
+	let truncated = false;
+
+	while (true) {
+		let chunk = p.read(65536);
+		if (type(chunk) != 'string' || !length(chunk))
+			break;
+		push(chunks, chunk);
+		buf_bytes += length(chunk);
+		while (buf_bytes > MAX_RAM_BYTES && length(chunks) > 1) {
+			buf_bytes -= length(shift(chunks));
+			truncated = true;
+		}
+	}
+	p.close();
+
+	let buf = length(chunks) ? join('', chunks) : '';
+	if (length(buf) > MAX_RAM_BYTES) {
+		buf = substr(buf, length(buf) - MAX_RAM_BYTES);
+		truncated = true;
+	}
+	if (truncated) {
+		let nl = index(buf, '\n');
+		if (nl >= 0)
+			buf = substr(buf, nl + 1);
+	}
+	return { ok: true, text: buf, truncated };
+}
+
+function run_ram_log_search(args, cfg, ctx) {
+	let now = now_sec();
+	let status = (type(args.status) == 'string') ? lc(trim(args.status)) : 'all';
+	let device = (type(args.device) == 'string') ? lc(trim(args.device)) : '';
+	let tag = (type(args.tag) == 'string') ? lc(trim(args.tag)) : '';
+	let domain = (type(args.domain) == 'string') ? norm_domain(args.domain) : '';
+	let allowlist = (type(args.allowlist) == 'string') ? lc(trim(args.allowlist)) : 'all';
+	let hide_noise = (args.hide_noise == null) ? true : !!args.hide_noise;
+	let search = (type(args.search) == 'string') ? lc(trim(args.search)) : '';
+	let allow_sig = join(',', cfg.allowed_domain);
+	let sig = join('\n', [ status, device, tag, domain, allowlist, hide_noise ? '1' : '0', search, allow_sig, '' + tag_rev ]);
+
+	if (!args.force && ram_cache && ram_cache.sig === sig && now >= ram_cache.at && now - ram_cache.at < RAM_CACHE_TTL_S)
+		return ram_cache.data;
+
+	let col_stats = call_collector('stats', {});
+	let is_extra = (col_stats && col_stats.logqueries == 'extra') || cfg.logqueries_cfg == 'extra';
+	let plan = build_ram_search_cmd(cfg, ctx, args, is_extra);
+	if (!plan.ok) {
+		return {
+			log_ok: false,
+			scope: 'unavailable',
+			logqueries: is_extra ? 'extra' : cfg.logqueries_cfg,
+			capped: false,
+			scanned_at: time(),
+			rows: []
+		};
+	}
+
+	if (plan.empty_match) {
+		let empty_data = {
+			log_ok: true,
+			scope: plan.scope,
+			logqueries: is_extra ? 'extra' : cfg.logqueries_cfg,
+			capped: false,
+			scanned_at: time(),
+			rows: []
+		};
+		ram_cache = { at: now, sig, data: empty_data };
+		return empty_data;
+	}
+
+	let raw = read_ram_search_log(plan.cmd);
+	let parsed = raw.ok ? parse_dnsmasq_log(raw.text, cfg, ctx) : { events: [], detected_extra: false };
+	let dev_memo = {};
+	let rows = [];
+	for (let ev in parsed.events) {
+		let dev = dev_memo[ev.client_ip];
+		if (!dev) {
+			dev = resolve_device(ev.client_ip, ctx);
+			dev_memo[ev.client_ip] = dev;
+		}
+		push(rows, {
+			ts: ev.ts,
+			device: dev.name,
+			device_id: dev.id,
+			auto_name: dev.auto_name,
+			ip: dev.ip,
+			mac: dev.mac,
+			source: dev.source,
+			tags: dev.tags,
+			domain: ev.domain,
+			qtype: ev.qtype,
+			response: ev.response,
+			origin: ev.origin,
+			status: ev.status,
+			allowlisted: ev.allowlisted
+		});
+	}
+
+	let filtered = filter_rows(rows, args);
+	let line_count = (raw.ok && length(raw.text) > 0)
+		? (length(split(raw.text, '\n')) - (ord(raw.text, length(raw.text) - 1) == 10 ? 1 : 0))
+		: 0;
+	let capped = raw.truncated || length(parsed.events) >= MAX_EVENTS || length(filtered) > MAX_RAM_RESULTS ||
+		(plan.scope == 'full_ram' && line_count >= MAX_RAM_LINES);
+	if (length(filtered) > MAX_RAM_RESULTS)
+		filtered = slice(filtered, 0, MAX_RAM_RESULTS);
+
+	let data = {
+		log_ok: raw.ok,
+		scope: plan.scope,
+		logqueries: parsed.detected_extra ? 'extra' : (is_extra ? 'extra' : cfg.logqueries_cfg),
+		capped,
+		scanned_at: time(),
+		rows: filtered
+	};
+	ram_cache = { at: now, sig, data };
+	return data;
+}
+
 const methods = {
 	status: {
 		call: function() {
@@ -2054,6 +2359,55 @@ const methods = {
 		}
 	},
 
+	search_ram_log: {
+		args: {
+			page: 1,
+			page_size: 50,
+			search: '',
+			status: 'all',
+			device: '',
+			tag: '',
+			domain: '',
+			allowlist: 'all',
+			hide_noise: true,
+			force: false
+		},
+		call: function(req) {
+			let args = req.args ?? {};
+			let page_size = (type(args.page_size) == 'int') ? args.page_size : MAX_PAGE_SIZE;
+			if (page_size < 1 || page_size > MAX_PAGE_SIZE)
+				page_size = MAX_PAGE_SIZE;
+			let page = (type(args.page) == 'int' && args.page >= 1) ? args.page : 1;
+
+			let cfg = load_adblock_config();
+			let ctx = load_device_context(false);
+			let res = run_ram_log_search(args, cfg, ctx);
+			let total_filtered = length(res.rows);
+			let total_pages = max(1, int((total_filtered + page_size - 1) / page_size));
+			if (page > total_pages)
+				page = total_pages;
+			let start = (page - 1) * page_size;
+			let page_rows = slice(res.rows, start, start + page_size);
+
+			return {
+				meta: {
+					log_ok: res.log_ok,
+					logqueries: res.logqueries,
+					log_size: cfg.log_size,
+					scope: res.scope,
+					capped: res.capped,
+					max_results: MAX_RAM_RESULTS,
+					updated_at: res.scanned_at,
+					total_filtered,
+					page,
+					page_size,
+					total_pages
+				},
+				rows: page_rows
+			};
+		}
+	},
+
 	tags: {
 		call: function() {
 			let custom = load_custom_tags();
@@ -2138,6 +2492,7 @@ const methods = {
 			tag_rev++;
 			dev_cache = null;
 			log_cache = null;
+			ram_cache = null;
 
 			return {
 				ok: true,
@@ -2169,6 +2524,7 @@ const methods = {
 			tag_rev++;
 			dev_cache = null;
 			log_cache = null;
+			ram_cache = null;
 
 			return { ok: true };
 		}

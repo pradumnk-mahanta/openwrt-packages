@@ -3,7 +3,7 @@
 		"description": "Adblock Fast Dashboard: read-only in-memory DNS stats and logs with isolated custom device tags",
 		"read": {
 			"ubus": {
-				"luci.adblock_dashboard": [ "status", "stats", "query", "tags" ],
+				"luci.adblock_dashboard": [ "status", "stats", "query", "tags", "search_ram_log" ],
 				"luci-rpc": [ "getDHCPLeases", "getHostHints" ],
 				"file": [ "list" ],
 				"uci": [ "get" ]
