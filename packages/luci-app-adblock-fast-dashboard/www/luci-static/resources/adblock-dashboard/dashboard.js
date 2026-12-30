@@ -29,6 +29,13 @@ const callQuery = rpc.declare({
 	expect: { '': {} }
 });
 
+const callSearchRamLog = rpc.declare({
+	object: 'luci.adblock_dashboard',
+	method: 'search_ram_log',
+	params: ['page', 'page_size', 'search', 'status', 'device', 'tag', 'domain', 'allowlist', 'hide_noise', 'force'],
+	expect: { '': {} }
+});
+
 const callTags = rpc.declare({
 	object: 'luci.adblock_dashboard',
 	method: 'tags',
@@ -131,6 +138,30 @@ function fetchQuery(params) {
 	);
 }
 
+function fetchRamSearch(params) {
+	const p = params || {};
+	return Promise.resolve().then(() => callSearchRamLog(
+		p.page || 1,
+		model.PAGE_SIZE,
+		p.search || '',
+		p.status || 'all',
+		p.device || '',
+		p.tag || '',
+		p.domain || '',
+		p.allowlist || 'all',
+		p.hide_noise === undefined ? true : !!p.hide_noise,
+		!!p.force
+	)).then(
+		(res) => {
+			if (!res || typeof res !== 'object' || !res.meta) {
+				return { data: null, error: 'RPCD returned an empty response while searching the full RAM log.' };
+			}
+			return { data: res, error: null };
+		},
+		(err) => ({ data: null, error: (err && (err.message || String(err))) || 'Full RAM log search failed' })
+	);
+}
+
 function fetchInitial() {
 	return Promise.all([
 		warmCss(),
@@ -167,6 +198,12 @@ function createController(initial, opts) {
 		data: (initial && initial.queryData) || null,
 		savedTags: (initial && initial.tagData && Array.isArray(initial.tagData.devices)) ? initial.tagData.devices : [],
 		error: (initial && initial.queryError) || null,
+		ramMode: false,
+		ramLoading: false,
+		ramData: null,
+		ramError: null,
+		ramPage: 1,
+		ramReqSeq: 0,
 		destroyed: false,
 		wasConnected: false,
 		reqSeq: 0,
@@ -380,20 +417,37 @@ function createController(initial, opts) {
 
 	const rangeEl = el('span', { text: 'Showing 0 queries' });
 	const firstBtn = el('button', { type: 'button', class: 'cbi-button', text: '« First', onClick: () => goPage(1) });
-	const prevBtn = el('button', { type: 'button', class: 'cbi-button', text: '‹ Prev', onClick: () => goPage(state.filters.page - 1) });
+	const prevBtn = el('button', { type: 'button', class: 'cbi-button', text: '‹ Prev', onClick: () => goPage((state.ramMode ? state.ramPage : state.filters.page) - 1) });
 	const pageInfoEl = el('span', { class: 'abfd-page-info', text: 'Page 1 of 1' });
-	const nextBtn = el('button', { type: 'button', class: 'cbi-button', text: 'Next ›', onClick: () => goPage(state.filters.page + 1) });
+	const nextBtn = el('button', { type: 'button', class: 'cbi-button', text: 'Next ›', onClick: () => goPage((state.ramMode ? state.ramPage : state.filters.page) + 1) });
 	const lastBtn = el('button', { type: 'button', class: 'cbi-button', text: 'Last »', onClick: () => {
-		const tp = (state.data && state.data.meta && state.data.meta.total_pages) || 1;
-		goPage(tp);
+		const meta = state.ramMode ? (state.ramData && state.ramData.meta) : (state.data && state.data.meta);
+		goPage((meta && meta.total_pages) || 1);
 	} });
 
 	const tableWindowPill = el('span', { class: 'abfd-meta-pill hidden' });
+	const ramSearchBtn = el('button', {
+		type: 'button',
+		class: 'cbi-button hidden',
+		text: 'Search full RAM log',
+		title: 'Scan the full in-memory dnsmasq log (zero flash writes) for older queries matching the current filter',
+		onClick: () => runRamSearch({ page: 1, force: state.ramMode })
+	});
+	const backToLiveBtn = el('button', {
+		type: 'button',
+		class: 'cbi-button hidden',
+		text: 'Back to live',
+		title: 'Return to live buffered rows and resume auto-refresh',
+		onClick: () => {
+			exitRamMode();
+			renderTable();
+		}
+	});
 	const tableCard = el('section', { class: 'cbi-section' }, [
 		el('div', { class: 'cbi-section-node abfd-card' }, [
 			el('div', { class: 'abfd-section-head' }, [
 				el('h3', { text: 'DNS Query Log' }),
-				tableWindowPill
+				el('div', { class: 'abfd-controls' }, [tableWindowPill, ramSearchBtn, backToLiveBtn])
 			]),
 			el('div', { class: 'abfd-toolbar' }, [
 				el('div', { class: 'abfd-toolbar-row' }, [
@@ -601,7 +655,58 @@ function createController(initial, opts) {
 		reload();
 	}
 
+	function hasActiveQueryFilter() {
+		const f = state.filters;
+		return Boolean(
+			f.device || f.tag || f.domain ||
+			(f.status && f.status !== 'all') ||
+			(f.allowlist && f.allowlist !== 'all') ||
+			(f.search && f.search.trim())
+		);
+	}
+
+	function exitRamMode() {
+		state.ramReqSeq++;
+		state.ramMode = false;
+		state.ramLoading = false;
+		state.ramData = null;
+		state.ramError = null;
+		state.ramPage = 1;
+	}
+
+	function runRamSearch(opts) {
+		if (state.destroyed) return Promise.resolve();
+		const o = opts || {};
+		const page = Math.max(1, Number(o.page) || 1);
+		const seq = ++state.ramReqSeq;
+		state.ramMode = true;
+		state.ramLoading = true;
+		state.ramError = null;
+		state.ramPage = page;
+		renderTable();
+		return fetchRamSearch(Object.assign({}, state.filters, { page, force: !!o.force })).then((res) => {
+			if (state.destroyed || seq !== state.ramReqSeq) return;
+			state.ramLoading = false;
+			if (res && res.data) {
+				state.ramData = res.data;
+				state.ramError = null;
+				if (res.data.meta && res.data.meta.page) state.ramPage = res.data.meta.page;
+			}
+			else {
+				state.ramError = (res && res.error) || 'Full RAM log search failed.';
+			}
+			renderTable();
+		});
+	}
+
 	function goPage(p) {
+		if (state.ramMode) {
+			const tp = (state.ramData && state.ramData.meta && state.ramData.meta.total_pages) || 1;
+			const next = Math.max(1, Math.min(tp, p));
+			if (next === state.ramPage && !state.ramError) return;
+			runRamSearch({ page: next, force: false });
+			return;
+		}
 		const tp = (state.data && state.data.meta && state.data.meta.total_pages) || 1;
 		const next = Math.max(1, Math.min(tp, p));
 		if (next === state.filters.page) return;
@@ -954,30 +1059,109 @@ function createController(initial, opts) {
 	}
 
 	function renderTable() {
-		const rows = (state.data && state.data.rows) || [];
-		const meta = (state.data && state.data.meta) || { total_filtered: 0, page: 1, page_size: model.PAGE_SIZE, total_pages: 1 };
+		const liveMeta = (state.data && state.data.meta) || { total_filtered: 0, page: 1, page_size: model.PAGE_SIZE, total_pages: 1 };
 		const summary = (state.data && state.data.summary) || {};
-		const buffered = Number(meta.rows_buffered) || 0;
+		const buffered = Number(liveMeta.rows_buffered) || 0;
 		const sessionTotal = Number(summary.total) || 0;
-		const dualWindow = (meta.source === 'collector' && sessionTotal > buffered);
+		const dualWindow = (liveMeta.source === 'collector' && sessionTotal > buffered);
 
-		if (meta.source === 'collector') {
-			const cap = meta.max_rows ? (' / ' + model.formatNumber(meta.max_rows)) : '';
-			tableWindowPill.textContent = 'Latest ' + model.formatNumber(buffered) + cap + ' rows';
+		const isRam = Boolean(state.ramMode);
+		const ramMeta = (state.ramData && state.ramData.meta) || { total_filtered: 0, page: state.ramPage || 1, page_size: model.PAGE_SIZE, total_pages: 1 };
+		const meta = isRam ? ramMeta : liveMeta;
+		const rows = isRam ? ((state.ramData && state.ramData.rows) || []) : ((state.data && state.data.rows) || []);
+
+		if (isRam) {
 			tableWindowPill.classList.remove('hidden');
-		}
-		else if (meta.source === 'fallback') {
-			tableWindowPill.textContent = 'Fallback · latest 12k lines';
-			tableWindowPill.classList.remove('hidden');
+			tableWindowPill.classList.add('is-info');
+			if (state.ramLoading) {
+				tableWindowPill.textContent = 'Searching full RAM log…';
+			}
+			else if (ramMeta.scope === 'recent_40k') {
+				tableWindowPill.textContent = 'Latest 40k log lines (paused)';
+			}
+			else {
+				tableWindowPill.textContent = 'Full RAM log (paused)';
+			}
+			ramSearchBtn.classList.remove('hidden');
+			ramSearchBtn.textContent = state.ramLoading ? 'Searching…' : 'Re-scan RAM log';
+			ramSearchBtn.disabled = Boolean(state.ramLoading);
+			backToLiveBtn.classList.remove('hidden');
 		}
 		else {
-			tableWindowPill.classList.add('hidden');
+			tableWindowPill.classList.remove('is-info');
+			backToLiveBtn.classList.add('hidden');
+			ramSearchBtn.textContent = 'Search full RAM log';
+			ramSearchBtn.disabled = false;
+			if (liveMeta.source === 'collector') {
+				const cap = liveMeta.max_rows ? (' / ' + model.formatNumber(liveMeta.max_rows)) : '';
+				tableWindowPill.textContent = 'Latest ' + model.formatNumber(buffered) + cap + ' rows';
+				tableWindowPill.classList.remove('hidden');
+			}
+			else if (liveMeta.source === 'fallback') {
+				tableWindowPill.textContent = 'Fallback · latest 12k lines';
+				tableWindowPill.classList.remove('hidden');
+			}
+			else {
+				tableWindowPill.classList.add('hidden');
+			}
+			if (dualWindow && hasActiveQueryFilter() && liveMeta.logqueries !== 'off') {
+				ramSearchBtn.classList.remove('hidden');
+			}
+			else {
+				ramSearchBtn.classList.add('hidden');
+			}
 		}
 
-		if (!rows.length) {
+		if (isRam && state.ramLoading && !rows.length) {
 			tbody.replaceChildren(el('tr', {}, [
-				el('td', { colspan: '4', class: 'abfd-empty', text: emptyTableMessage(meta) })
+				el('td', { colspan: '4', class: 'abfd-empty', text: 'Searching full in-memory dnsmasq log…' })
 			]));
+		}
+		else if (isRam && state.ramError) {
+			tbody.replaceChildren(el('tr', {}, [
+				el('td', { colspan: '4', class: 'abfd-empty', text: 'Full RAM log search error: ' + state.ramError })
+			]));
+		}
+		else if (!rows.length) {
+			if (isRam) {
+				let msg = 'No matching queries found in the full RAM log';
+				if (ramMeta.log_ok === false) {
+					msg = 'logread is unavailable for full RAM log search.';
+				}
+				else if (ramMeta.scope === 'recent_40k') {
+					msg = 'No matching queries found in the latest 40,000 log lines. Add a device, domain, or search term to scan the full RAM log.';
+				}
+				else if (ramMeta.log_size) {
+					msg += ' (' + model.formatNumber(ramMeta.log_size) + ' KiB buffer).';
+				}
+				else {
+					msg += '.';
+				}
+				tbody.replaceChildren(el('tr', {}, [
+					el('td', { colspan: '4', class: 'abfd-empty', text: msg })
+				]));
+			}
+			else if (dualWindow && liveMeta.logqueries !== 'off') {
+				const inlineBtn = el('button', {
+					type: 'button',
+					class: 'cbi-button',
+					text: 'Search full RAM log',
+					onClick: () => runRamSearch({ page: 1, force: false })
+				});
+				tbody.replaceChildren(el('tr', {}, [
+					el('td', { colspan: '4', class: 'abfd-empty' }, [
+						el('div', { class: 'abfd-controls', style: 'justify-content:center' }, [
+							el('span', { text: emptyTableMessage(liveMeta) }),
+							inlineBtn
+						])
+					])
+				]));
+			}
+			else {
+				tbody.replaceChildren(el('tr', {}, [
+					el('td', { colspan: '4', class: 'abfd-empty', text: emptyTableMessage(liveMeta) })
+				]));
+			}
 		}
 		else {
 			tbody.replaceChildren(...rows.map((row) => {
@@ -1058,7 +1242,16 @@ function createController(initial, opts) {
 		const start = total ? ((page - 1) * pageSize + 1) : 0;
 		const end = Math.min(total, page * pageSize);
 
-		const winSuffix = dualWindow ? (' (in latest ' + model.formatNumber(buffered) + ' buffered)') : '';
+		let winSuffix = '';
+		if (isRam) {
+			const scopeText = ramMeta.scope === 'recent_40k' ? 'latest 40k log lines' : 'full RAM log';
+			const capText = ramMeta.capped ? (' · newest ' + model.formatNumber(ramMeta.max_results || 1000) + ' max') : '';
+			winSuffix = ' (' + scopeText + capText + ' · live refresh paused)';
+		}
+		else if (dualWindow) {
+			winSuffix = ' (in latest ' + model.formatNumber(buffered) + ' buffered)';
+		}
+
 		rangeEl.textContent = total
 			? ('Showing ' + model.formatNumber(start) + '–' + model.formatNumber(end) + ' of ' + model.formatNumber(total) + ' queries' + winSuffix)
 			: ('Showing 0 queries' + winSuffix);
@@ -1216,6 +1409,10 @@ function createController(initial, opts) {
 
 	function reload(reloadOpts) {
 		if (state.destroyed) return Promise.resolve();
+		if (state.ramMode) {
+			exitRamMode();
+			renderTable();
+		}
 		const seq = ++state.reqSeq;
 		if (!(reloadOpts && reloadOpts.keepPage) && state.filters.page < 1) {
 			state.filters.page = 1;
@@ -1262,7 +1459,7 @@ function createController(initial, opts) {
 				destroy();
 				return Promise.resolve();
 			}
-			if (!state.active || !state.autoRefresh || state.modalOpen || (typeof document !== 'undefined' && document.hidden)) {
+			if (!state.active || !state.autoRefresh || state.modalOpen || state.ramMode || state.ramLoading || (typeof document !== 'undefined' && document.hidden)) {
 				return Promise.resolve();
 			}
 			return reload({ keepPage: true });

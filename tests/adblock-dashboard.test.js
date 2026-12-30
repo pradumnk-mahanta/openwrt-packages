@@ -328,7 +328,7 @@ test('package layout, LF line endings, metadata, ACL isolation, and security con
 	const acl = JSON.parse(fs.readFileSync(aclPath, 'utf8'));
 	const entry = acl['luci-app-adblock-fast-dashboard'];
 	assert.ok(entry && entry.read && entry.write);
-	assert.deepEqual(entry.read.ubus['luci.adblock_dashboard'], ['status', 'stats', 'query', 'tags']);
+	assert.deepEqual(entry.read.ubus['luci.adblock_dashboard'], ['status', 'stats', 'query', 'tags', 'search_ram_log']);
 	assert.deepEqual(entry.read.uci, ['adblock-fast', 'dhcp', 'system', 'adblock-dashboard']);
 	assert.equal(entry.write.uci, undefined, 'no global UCI write ACL');
 	assert.equal(entry.write.file, undefined, 'no file write ACL');
@@ -348,8 +348,13 @@ test('package layout, LF line endings, metadata, ACL isolation, and security con
 	assert.match(ucode, /status:\s*\{\s*call:\s*function\(\)\s*\{\s*let cfg = load_adblock_config\(\);/, 'status reads config without calling get_snapshot');
 	assert.match(ucode, /call_collector\('stats'/, 'stats prefers live collector ubus object');
 	assert.match(ucode, /call_collector\('query'/, 'query prefers live collector ubus object');
+	assert.match(ucode, /search_ram_log:\s*\{/, 'exposes on-demand search_ram_log ubus method');
+	assert.match(ucode, /RE_GREP_SAFE\s*=\s*\/\^\[a-z0-9_\.:\\\/-\]\+\$\//, 'strictly allow-lists grep literals for RAM search');
+	assert.ok((ucode.match(/ram_cache = null;/g) || []).length >= 2, 'invalidates ram_cache when custom device tags are edited or deleted');
 	assert.ok(ucode.indexOf('function resolve_device(') < ucode.indexOf('function merge_collector_response('), 'resolve_device must be declared before merge_collector_response (ucode does not hoist)');
 	assert.ok(ucode.indexOf('function canon_ip(') < ucode.indexOf('function collect_device_filter_ips('), 'canon_ip must be declared before collect_device_filter_ips');
+	assert.ok(ucode.indexOf('function compress_ip(') < ucode.indexOf('function build_ram_search_cmd('), 'compress_ip must be declared before build_ram_search_cmd');
+	assert.ok(ucode.indexOf('function is_safe_grep_term(') < ucode.indexOf('function build_ram_search_cmd('), 'is_safe_grep_term must be declared before build_ram_search_cmd');
 	assert.ok(ucode.indexOf('function matches_allowlist(') < ucode.indexOf('function merge_collector_response('), 'matches_allowlist must be declared before merge_collector_response');
 	assert.match(ucode, /source:\s*'fallback'/, 'surfaces fallback source state when collector is unavailable');
 	assert.match(ucode, /read_ipv6_neighbors\(\)/, 'maps IPv6 SLAAC/ULA addresses to MAC via neighbor table');
@@ -416,7 +421,7 @@ test('package layout, LF line endings, metadata, ACL isolation, and security con
 	assert.equal(/^['"]require\s+view\.adblock-fast\.overview(?:\s+as\s+\S+)?['"]\s*;/m.test(fs.readFileSync(viewPath, 'utf8')), false, 'must not require view.adblock-fast.overview (LuCI loader calls new _class() triggering View.__init__)');
 	assert.match(ucode, /connect\(null,\s*COLLECTOR_TIMEOUT_S\)/, 'uses short timeout on collector ubus connection so rpcd never stalls');
 	assert.match(collector, /let canon_ip_memo = \{\};/, 'memoizes canon_ip for fast backfill and query filtering');
-	assert.equal(pkg.local.revision, 16);
+	assert.equal(pkg.local.revision, 17);
 	for (const dep of ['luci-base', 'luci-app-adblock-fast', 'rpcd-mod-ucode', 'ucode', 'ucode-mod-fs', 'ucode-mod-uci', 'ucode-mod-ubus', 'ucode-mod-uloop']) {
 		assert.match(pkg.local.depends, new RegExp(`\\b${dep}\\b`));
 	}
@@ -1151,16 +1156,17 @@ test('collector UI labels both windows explicitly and explains 0 buffered rows w
 	allRankRows[1].click();
 	await flush();
 	assert.equal(
-		ctrl.root.querySelector('tbody').textContent,
+		ctrl.root.querySelector('tbody').querySelector('span').textContent,
 		`${deviceId} has 114,297 queries in session; 0 in the latest 10,000 buffered rows.`
 	);
+	assert.equal(ctrl.root.querySelector('tbody').querySelector('button').textContent, 'Search full RAM log');
 	assert.match(ctrl.root.querySelector('.abfd-pagination').textContent, /Showing 0 queries \(in latest 10,000 buffered\)/);
 
 	// With an extra filter active (Hide PTR / localhost), wording qualifies "matching current filters".
 	hideBtn.click();
 	await flush();
 	assert.equal(
-		ctrl.root.querySelector('tbody').textContent,
+		ctrl.root.querySelector('tbody').querySelector('span').textContent,
 		`${deviceId} has 114,297 queries in session; 0 matching current filters in the latest 10,000 buffered rows.`
 	);
 
@@ -1171,7 +1177,7 @@ test('collector UI labels both windows explicitly and explains 0 buffered rows w
 	allRankRows[0].click();
 	await flush();
 	assert.equal(
-		ctrl.root.querySelector('tbody').textContent,
+		ctrl.root.querySelector('tbody').querySelector('span').textContent,
 		'old.example.com has 12,000 queries in session; 0 in the latest 10,000 buffered rows.'
 	);
 
@@ -1181,7 +1187,7 @@ test('collector UI labels both windows explicitly and explains 0 buffered rows w
 	ctrl.root.querySelector('.abfd-kpi-blocked').click();
 	await flush();
 	assert.equal(
-		ctrl.root.querySelector('tbody').textContent,
+		ctrl.root.querySelector('tbody').querySelector('span').textContent,
 		'225,474 blocked queries in session; 0 matching in the latest 10,000 buffered rows.'
 	);
 });
@@ -1398,4 +1404,210 @@ test('collect_device_filter_ips resolves unmapped IPv6 addresses and avoids empt
 		Array.from(collect_device_filter_ips(ctx, 'aa:bb:cc:dd:ee:99', '')),
 		[]
 	);
+});
+
+test('on-demand full RAM log search pauses polling, paginates, exits cleanly, and discards stale responses', async () => {
+	const env = createMockDom();
+	const model = loadLuciModule(path.join(RES, 'adblock-dashboard', 'model.js'), env);
+	const flush = () => new Promise((r) => setImmediate(r));
+	const deviceId = 'fd68:83c6:15ac:0:fd29:6e55:f498:251b';
+	const liveRow = {
+		ts: '20:11:13', device: 'Phone', device_id: 'aa:bb:cc:dd:ee:01', auto_name: 'Phone',
+		ip: '192.168.1.147', mac: 'aa:bb:cc:dd:ee:01', source: 'static', tags: [],
+		domain: 'live.example.com', qtype: 'A', response: '1.2.3.4', origin: 'upstream', status: 'allowed', allowlisted: false
+	};
+	const makeLivePayload = (totalFiltered, rows) => ({
+		summary: { total: 50000, allowed: 30000, blocked: 15000, rewritten: 5000, allowlisted: 0 },
+		top: {
+			queries: [{ domain: 'old.example.com', count: 1200, allowlisted: false }],
+			blocked: [],
+			rewritten: [],
+			clients: [{ id: deviceId, name: deviceId, ip: deviceId, source: 'ip', tags: [], total: 5000, blocked: 2000 }]
+		},
+		devices: [{ id: deviceId, name: deviceId, ip: deviceId, source: 'ip', tags: [], total: 5000, blocked: 2000 }],
+		tags: [],
+		allowlist: [],
+		meta: {
+			installed: true, enabled: true, dns: 'dnsmasq.servers', logqueries: 'extra',
+			source: 'collector', rows_buffered: 10000, max_rows: 10000,
+			log_size: 131072, log_ok: true, truncated: true, updated_at: 1700000000,
+			total_filtered: totalFiltered, page: 1, page_size: 50, total_pages: Math.max(1, Math.ceil(totalFiltered / 50))
+		},
+		rows
+	});
+
+	let pollCallback = null;
+	let queryCalls = 0;
+	const ramCalls = [];
+	const deferredRam = [];
+	let holdRam = false;
+
+	const requires = {
+		rpc: {
+			declare: (spec) => (...args) => {
+				if (spec.method === 'tags') return Promise.resolve({ devices: [] });
+				if (spec.method === 'query') {
+					queryCalls++;
+					return Promise.resolve(makeLivePayload(0, []));
+				}
+				if (spec.method === 'search_ram_log') {
+					ramCalls.push(args);
+					if (holdRam) {
+						return new Promise((resolve) => deferredRam.push(resolve));
+					}
+					const page = args[0] || 1;
+					const force = Boolean(args[9]);
+					const rowDomain = page === 2 ? 'older-p2.example.com' : (force ? 'rescanned.example.com' : 'older-p1.example.com');
+					return Promise.resolve({
+						meta: {
+							log_ok: true, logqueries: 'extra', log_size: 131072,
+							scope: 'full_ram', capped: true, max_results: 1000,
+							updated_at: 1700000100, total_filtered: 100, page, page_size: 50, total_pages: 2
+						},
+						rows: [{
+							ts: '18:00:00', device: deviceId, device_id: deviceId, auto_name: '',
+							ip: deviceId, mac: '', source: 'ip', tags: [],
+							domain: rowDomain, qtype: 'A', response: '0.0.0.0', origin: 'addnhosts', status: 'blocked', allowlisted: false
+						}]
+					});
+				}
+				return Promise.resolve({});
+			}
+		},
+		poll: { add: (fn) => { pollCallback = fn; }, remove: () => {} },
+		'adblock-dashboard.model': model
+	};
+
+	const dash = loadLuciModule(path.join(RES, 'adblock-dashboard', 'dashboard.js'), env, { requires });
+	const ctrl = dash.createController({
+		tagData: { devices: [] },
+		queryData: makeLivePayload(10000, [liveRow])
+	}, { usePoll: true });
+
+	const buttons = () => ctrl.root.querySelectorAll('button');
+	const headerRamBtn = () => buttons().find((b) => b.textContent === 'Search full RAM log' || b.textContent === 'Re-scan RAM log' || b.textContent === 'Searching…');
+	const backBtn = () => buttons().find((b) => b.textContent === 'Back to live');
+
+	// Header button stays hidden until a filter is active.
+	assert.ok(headerRamBtn().classList.contains('hidden'));
+	assert.ok(backBtn().classList.contains('hidden'));
+	assert.equal(ramCalls.length, 0);
+
+	// Activate device filter -> 0 buffered rows, both inline and header RAM search buttons appear.
+	ctrl.root.querySelectorAll('.abfd-rank-row')[1].click();
+	await flush();
+	assert.equal(queryCalls, 1);
+	assert.equal(headerRamBtn().classList.contains('hidden'), false);
+	assert.equal(ctrl.root.querySelector('tbody').querySelector('button').textContent, 'Search full RAM log');
+	assert.equal(ramCalls.length, 0, 'never scans full RAM log automatically');
+
+	// Start RAM search while holding the response to verify loading state and paused polling.
+	holdRam = true;
+	ctrl.root.querySelector('tbody').querySelector('button').click();
+	assert.ok(ctrl.root.querySelectorAll('.abfd-meta-pill').some((p) => p.textContent === 'Searching full RAM log…'));
+	await pollCallback();
+	assert.equal(queryCalls, 1, 'pollFn must skip polling while ramLoading is true');
+
+	// Resolve page 1.
+	holdRam = false;
+	deferredRam.shift()({
+		meta: {
+			log_ok: true, logqueries: 'extra', log_size: 131072,
+			scope: 'full_ram', capped: true, max_results: 1000,
+			updated_at: 1700000100, total_filtered: 100, page: 1, page_size: 50, total_pages: 2
+		},
+		rows: [{
+			ts: '18:00:00', device: deviceId, device_id: deviceId, auto_name: '',
+			ip: deviceId, mac: '', source: 'ip', tags: [],
+			domain: 'older-p1.example.com', qtype: 'A', response: '0.0.0.0', origin: 'addnhosts', status: 'blocked', allowlisted: false
+		}]
+	});
+	await flush();
+	assert.equal(ramCalls.length, 1);
+	assert.equal(ramCalls[0][0], 1);
+	assert.equal(ramCalls[0][4], deviceId);
+	assert.equal(ramCalls[0][9], false);
+	assert.ok(ctrl.root.querySelectorAll('.abfd-meta-pill').some((p) => p.textContent === 'Full RAM log (paused)'));
+	assert.equal(backBtn().classList.contains('hidden'), false);
+	assert.match(ctrl.root.querySelector('tbody').textContent, /older-p1\.example\.com/);
+	assert.match(ctrl.root.querySelector('.abfd-pagination').textContent, /Showing 1–50 of 100 queries \(full RAM log · newest 1,000 max · live refresh paused\)/);
+
+	// Polling stays paused while viewing RAM results.
+	await pollCallback();
+	assert.equal(queryCalls, 1, 'pollFn must skip polling while ramMode is true');
+
+	// Paginate within RAM mode -> calls search_ram_log page 2, force=false.
+	buttons().find((b) => b.textContent === 'Next ›').click();
+	await flush();
+	assert.equal(ramCalls.length, 2);
+	assert.equal(ramCalls[1][0], 2);
+	assert.equal(ramCalls[1][9], false);
+	assert.match(ctrl.root.querySelector('tbody').textContent, /older-p2\.example\.com/);
+
+	// Re-scan RAM log -> calls search_ram_log page 1, force=true.
+	headerRamBtn().click();
+	await flush();
+	assert.equal(ramCalls.length, 3);
+	assert.equal(ramCalls[2][0], 1);
+	assert.equal(ramCalls[2][9], true);
+	assert.match(ctrl.root.querySelector('tbody').textContent, /rescanned\.example\.com/);
+
+	// Stale in-flight RAM response is discarded after Back to live.
+	holdRam = true;
+	headerRamBtn().click();
+	await flush();
+	assert.equal(deferredRam.length, 1);
+	backBtn().click();
+	assert.equal(queryCalls, 1, 'Back to live restores live view without an extra RPC');
+	assert.equal(ctrl.getState().ramMode, false);
+	assert.equal(backBtn().classList.contains('hidden'), true);
+	deferredRam.shift()({
+		meta: { log_ok: true, scope: 'full_ram', capped: false, max_results: 1000, updated_at: 1700000200, total_filtered: 1, page: 1, page_size: 50, total_pages: 1 },
+		rows: [{ ts: '17:00:00', device: deviceId, device_id: deviceId, ip: deviceId, source: 'ip', tags: [], domain: 'stale.example.com', qtype: 'A', response: '1.1.1.1', origin: 'upstream', status: 'allowed', allowlisted: false }]
+	});
+	await flush();
+	assert.equal(ctrl.getState().ramMode, false);
+	assert.equal(/stale\.example\.com/.test(ctrl.root.querySelector('tbody').textContent), false);
+
+	// Stale in-flight RAM response is also discarded when reload() runs for a filter change.
+	headerRamBtn().click();
+	await flush();
+	assert.equal(deferredRam.length, 1);
+	assert.equal(ctrl.getState().ramMode, true);
+	ctrl.reload();
+	await flush();
+	assert.equal(queryCalls, 2);
+	assert.equal(ctrl.getState().ramMode, false);
+	deferredRam.shift()({
+		meta: { log_ok: true, scope: 'recent_40k', capped: false, max_results: 1000, updated_at: 1700000300, total_filtered: 0, page: 1, page_size: 50, total_pages: 1 },
+		rows: []
+	});
+	await flush();
+	assert.equal(ctrl.getState().ramMode, false);
+
+	// recent_40k empty response shows clear guidance.
+	holdRam = false;
+	const dash2 = loadLuciModule(path.join(RES, 'adblock-dashboard', 'dashboard.js'), env, {
+		requires: {
+			rpc: {
+				declare: (spec) => () => {
+					if (spec.method === 'tags') return Promise.resolve({ devices: [] });
+					if (spec.method === 'search_ram_log') {
+						return Promise.resolve({
+							meta: { log_ok: true, scope: 'recent_40k', capped: false, max_results: 1000, updated_at: 1700000400, total_filtered: 0, page: 1, page_size: 50, total_pages: 1 },
+							rows: []
+						});
+					}
+					return Promise.resolve(makeLivePayload(0, []));
+				}
+			},
+			poll: { add: () => {}, remove: () => {} },
+			'adblock-dashboard.model': model
+		}
+	});
+	const ctrl2 = dash2.createController({ tagData: { devices: [] }, queryData: makeLivePayload(0, []) }, { usePoll: false });
+	ctrl2.root.querySelector('tbody').querySelector('button').click();
+	await flush();
+	assert.ok(ctrl2.root.querySelectorAll('.abfd-meta-pill').some((p) => p.textContent === 'Latest 40k log lines (paused)'));
+	assert.match(ctrl2.root.querySelector('tbody').textContent, /latest 40,000 log lines/);
 });
