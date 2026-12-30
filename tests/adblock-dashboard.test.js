@@ -414,7 +414,9 @@ test('package layout, LF line endings, metadata, ACL isolation, and security con
 	assert.match(collector, /hide_noise:\s*true/, 'collector exposes hide_noise query arg defaulted to true');
 	assert.equal(pkg.local.arch, 'noarch');
 	assert.equal(/^['"]require\s+view\.adblock-fast\.overview(?:\s+as\s+\S+)?['"]\s*;/m.test(fs.readFileSync(viewPath, 'utf8')), false, 'must not require view.adblock-fast.overview (LuCI loader calls new _class() triggering View.__init__)');
-	assert.equal(pkg.local.revision, 15);
+	assert.match(ucode, /connect\(null,\s*COLLECTOR_TIMEOUT_S\)/, 'uses short timeout on collector ubus connection so rpcd never stalls');
+	assert.match(collector, /let canon_ip_memo = \{\};/, 'memoizes canon_ip for fast backfill and query filtering');
+	assert.equal(pkg.local.revision, 16);
 	for (const dep of ['luci-base', 'luci-app-adblock-fast', 'rpcd-mod-ucode', 'ucode', 'ucode-mod-fs', 'ucode-mod-uci', 'ucode-mod-ubus', 'ucode-mod-uloop']) {
 		assert.match(pkg.local.depends, new RegExp(`\\b${dep}\\b`));
 	}
@@ -1007,7 +1009,7 @@ return view.extend({
 		const loaded = await instance.load();
 		assert.deepEqual(requestCalls, ['/luci-static/resources/view/adblock-fast/overview.js?v=test1']);
 		assert.equal(loaded.dashAvailable, true);
-		assert.equal(stats.queryCalls, 1, 'preloads dashboard when Dashboard is the default tab');
+		assert.equal(stats.queryCalls, 0, 'never blocks AdBlock Fast View.load() on dashboard fetchInitial()');
 
 		const viewEl = env.document.createElement('div');
 		viewEl.setAttribute('id', 'view');
@@ -1020,6 +1022,8 @@ return view.extend({
 		viewEl.appendChild(pageActions);
 		env.maincontent.appendChild(viewEl);
 		env.flushRaf();
+		await new Promise((r) => setImmediate(r));
+		assert.equal(stats.queryCalls, 1, 'fetches dashboard asynchronously after render()');
 
 		// Verify handleSaveApply and collectSchedule from compiled upstream prototype work with this._map.
 		const saveRes = await instance.handleSaveApply({});
@@ -1261,6 +1265,7 @@ test('collector retains full-session counters across ring eviction, refreshes ro
 		max_rows: 20,
 		local_cfg: { allowlist: ['safe.example.com'] },
 		allow_memo: {},
+		canon_ip_memo: {},
 		summary: { total: 0, allowed: 0, blocked: 0, rewritten: 0, allowlisted: 0 },
 		dom_map: {}, blk_map: {}, rew_map: {}, cli_map: {},
 		rows: [], row_head: 0, row_count: 0, seq: 0, updated_at: 0, detected_extra: true,

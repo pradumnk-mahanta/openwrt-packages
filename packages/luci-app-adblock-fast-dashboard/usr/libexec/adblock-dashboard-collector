@@ -97,30 +97,39 @@ function norm_ip(v) {
 	return '';
 }
 
+let canon_ip_memo = {};
+
 function canon_ip(v) {
+	if (type(v) != 'string' || !length(v))
+		return '';
+	if (exists(canon_ip_memo, v))
+		return canon_ip_memo[v];
 	let s = norm_ip(v);
-	if (!length(s) || index(s, ':') < 0)
-		return s;
-	let halves = split(s, '::');
-	if (length(halves) > 2)
-		return s;
-	let left = length(halves[0]) ? split(halves[0], ':') : [];
-	let right = (length(halves) == 2 && length(halves[1])) ? split(halves[1], ':') : [];
-	let missing = 8 - length(left) - length(right);
-	if (length(halves) == 2 && missing < 0)
-		return s;
-	if (length(halves) == 1 && length(left) != 8)
-		return s;
-	let parts = [];
-	for (let h in left)
-		push(parts, sprintf('%x', hex(h)));
-	if (length(halves) == 2) {
-		for (let i = 0; i < missing; i++)
-			push(parts, '0');
+	let res = s;
+	if (length(s) && index(s, ':') >= 0) {
+		let halves = split(s, '::');
+		if (length(halves) <= 2) {
+			let left = length(halves[0]) ? split(halves[0], ':') : [];
+			let right = (length(halves) == 2 && length(halves[1])) ? split(halves[1], ':') : [];
+			let missing = 8 - length(left) - length(right);
+			if ((length(halves) == 2 && missing >= 0) || (length(halves) == 1 && length(left) == 8)) {
+				let parts = [];
+				for (let h in left)
+					push(parts, sprintf('%x', hex(h)));
+				if (length(halves) == 2) {
+					for (let i = 0; i < missing; i++)
+						push(parts, '0');
+				}
+				for (let h in right)
+					push(parts, sprintf('%x', hex(h)));
+				res = join(':', parts);
+			}
+		}
 	}
-	for (let h in right)
-		push(parts, sprintf('%x', hex(h)));
-	return join(':', parts);
+	if (length(canon_ip_memo) > 2048)
+		canon_ip_memo = {};
+	canon_ip_memo[v] = res;
+	return res;
 }
 
 function matches_allowlist(domain, allowlist) {
@@ -644,17 +653,15 @@ function process_line(line) {
 				if (pending_extra[key])
 					flush_ev(pending_extra[key]);
 				if (length(pending_extra) >= MAX_PENDING_EXTRA) {
-					let oldest_k = null;
-					let oldest_t = 2147483647;
-					for (let k, v in pending_extra) {
-						if ((v.at ?? 0) < oldest_t) {
-							oldest_t = v.at ?? 0;
-							oldest_k = k;
-						}
-					}
-					if (oldest_k != null) {
-						flush_ev(pending_extra[oldest_k]);
-						delete pending_extra[oldest_k];
+					let evict_arr = [];
+					for (let k, v in pending_extra)
+						push(evict_arr, [ k, v.at ?? 0, v.seq ?? 0 ]);
+					sort(evict_arr, (a, b) => (a[1] - b[1]) || (a[2] - b[2]));
+					let drop = length(evict_arr) - (MAX_PENDING_EXTRA - 64);
+					for (let i = 0; i < drop; i++) {
+						let ek = evict_arr[i][0];
+						flush_ev(pending_extra[ek]);
+						delete pending_extra[ek];
 					}
 				}
 				pending_extra[key] = {
@@ -1032,8 +1039,10 @@ function is_noise_row(row) {
 		return true;
 	if (length(d) > 9 && substr(d, length(d) - 9) == '.ip6.arpa')
 		return true;
-	let cip = canon_ip(row.client_ip ?? '');
-	return (cip == '127.0.0.1' || cip == '0:0:0:0:0:0:0:1');
+	let cip = row.client_ip ?? '';
+	if (cip == '127.0.0.1' || cip == '::1' || cip == '0:0:0:0:0:0:0:1')
+		return true;
+	return (index(cip, ':') >= 0 && canon_ip(cip) == '0:0:0:0:0:0:0:1');
 }
 
 const ubus_methods = {
