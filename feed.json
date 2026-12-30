@@ -120,60 +120,60 @@
     {
       "name": "luci-theme-vantage",
       "repo": "https://github.com/anothaDev/luci-theme-vantage",
-      "version": "v1.5.1",
+      "version": "v1.5.2",
       "assets": {
         "noarch": {
-          "file": "luci-theme-vantage-1.5.1-r1.apk",
+          "file": "luci-theme-vantage-1.5.2-r1.apk",
           "match": "luci-theme-vantage-[0-9.]+(?:-r[0-9]+)?[.]apk",
-          "sha256": "4c0479302e2780f5b0cb8211f60c00951875e6fdc7c45bf75d65c3b6d8894d77"
+          "sha256": "13920bb86b6c0df0257d7eafe1c3def40fbfcfb49be5316b9d4e2f670aefb4cc"
         }
       }
     },
     {
       "name": "luci-app-vantage",
       "repo": "https://github.com/anothaDev/luci-theme-vantage",
-      "version": "v1.5.1",
+      "version": "v1.5.2",
       "assets": {
         "noarch": {
-          "file": "luci-app-vantage-1.5.1-r1.apk",
+          "file": "luci-app-vantage-1.5.2-r1.apk",
           "match": "luci-app-vantage-[0-9.]+(?:-r[0-9]+)?[.]apk",
-          "sha256": "6f0b9f2b8825a5309c9061aba9cfadc7a739fb99e0ffbc66cfcd108a9f157e53"
+          "sha256": "7da35eae879d03ac2e1809831f726d035a68f40c68f3ab4f7111521b6389c5e9"
         }
       }
     },
     {
       "name": "luci-app-vantage-aps",
       "repo": "https://github.com/anothaDev/luci-theme-vantage",
-      "version": "v1.5.1",
+      "version": "v1.5.2",
       "assets": {
         "noarch": {
-          "file": "luci-app-vantage-aps-1.5.1-r1.apk",
+          "file": "luci-app-vantage-aps-1.5.2-r1.apk",
           "match": "luci-app-vantage-aps-[0-9.]+(?:-r[0-9]+)?[.]apk",
-          "sha256": "081e833ff163653fb219f855566242527067a19b0993bfe83f7334f390988a81"
+          "sha256": "53fd744d30e4bc6987978017bf7761dcd8067a2865738d91688c90aef7263733"
         }
       }
     },
     {
       "name": "luci-app-vantage-traffic",
       "repo": "https://github.com/anothaDev/luci-theme-vantage",
-      "version": "v1.5.1",
+      "version": "v1.5.2",
       "assets": {
         "noarch": {
-          "file": "luci-app-vantage-traffic-1.5.1-r1.apk",
+          "file": "luci-app-vantage-traffic-1.5.2-r1.apk",
           "match": "luci-app-vantage-traffic-[0-9.]+(?:-r[0-9]+)?[.]apk",
-          "sha256": "aa35c200663189a917c16ca65f4b0e1ae5db084c8e2595ab72012e65ff294fed"
+          "sha256": "eff2171676337dc9450609bdf76fcf25cc2cc5946a64b806210581cbfe91f737"
         }
       }
     },
     {
       "name": "luci-app-vantage-tailscale",
       "repo": "https://github.com/anothaDev/luci-theme-vantage",
-      "version": "v1.5.1",
+      "version": "v1.5.2",
       "assets": {
         "noarch": {
-          "file": "luci-app-vantage-tailscale-1.5.1-r1.apk",
+          "file": "luci-app-vantage-tailscale-1.5.2-r1.apk",
           "match": "luci-app-vantage-tailscale-[0-9.]+(?:-r[0-9]+)?[.]apk",
-          "sha256": "a9b9e0870a22c8257f734ef4bc4956c00dedbacd6bc1852831eb28c1c6c12df7"
+          "sha256": "a491559ccd84d7287643bf0d29d7ad4ac387a648ae3f932ebae93a4616c0888a"
         }
       }
     },
