@@ -1,0 +1,127 @@
+#!/usr/bin/env ucode
+// Detached background worker for luci.adblock_dashboard.search_ram_log.
+// Runs outside single-threaded rpcd so large in-memory logread scans never
+// stall LuCI RPCs or hit browser XHR timeouts. Zero flash writes (tmpfs only).
+
+'use strict';
+
+import { readfile, rename, stat, unlink, writefile } from 'fs';
+
+const RAM_SEARCH_DIR = '/tmp/abfd-ram-search';
+const REQ_PATH = RAM_SEARCH_DIR + '/req.json';
+const STATUS_PATH = RAM_SEARCH_DIR + '/status.json';
+const RESULT_PATH = RAM_SEARCH_DIR + '/result.json';
+const WORKER_PID_PATH = RAM_SEARCH_DIR + '/worker.pid';
+const CMD_PID_PATH = RAM_SEARCH_DIR + '/cmd.pid';
+const RPCD_MOD_PATH = '/usr/share/rpcd/ucode/luci.adblock_dashboard';
+const RE_JOB_ID = /^[0-9]+_[0-9]+$/;
+
+function now_sec() {
+	let c = clock(true);
+	return c ? c[0] : time();
+}
+
+function read_json_file(path) {
+	let txt = readfile(path);
+	if (type(txt) != 'string' || !length(txt))
+		return null;
+	try {
+		return json(txt);
+	}
+	catch (e) {
+		return null;
+	}
+}
+
+function write_json_atomic(path, val) {
+	let tmp = path + '.tmp';
+	if (writefile(tmp, sprintf('%J', val)) == null)
+		return false;
+	return rename(tmp, path) != null;
+}
+
+function current_job_matches(job_id) {
+	let req = read_json_file(REQ_PATH);
+	return (req && req.job_id == job_id);
+}
+
+function self_pid() {
+	let st = readfile('/proc/self/stat');
+	if (type(st) != 'string')
+		return 0;
+	let sp = index(st, ' ');
+	if (sp <= 0)
+		return 0;
+	return int(substr(st, 0, sp));
+}
+
+function cleanup_if_owner(job_id, my_pid) {
+	if (current_job_matches(job_id)) {
+		unlink(STATUS_PATH);
+		unlink(CMD_PID_PATH);
+	}
+	let wp = readfile(WORKER_PID_PATH);
+	if (type(wp) == 'string' && my_pid > 0 && int(trim(wp)) == my_pid)
+		unlink(WORKER_PID_PATH);
+}
+
+let job_id = (length(ARGV) > 0 && type(ARGV[0]) == 'string') ? trim(ARGV[0]) : '';
+if (!match(job_id, RE_JOB_ID))
+	exit(1);
+
+if (getenv('ABFD_RAM_WORKER') != '1')
+	exit(1);
+
+let req = read_json_file(REQ_PATH);
+if (!req || req.job_id != job_id || type(req.args) != 'object')
+	exit(0);
+
+let my_pid = self_pid();
+if (my_pid > 0)
+	writefile(WORKER_PID_PATH, '' + my_pid + '\n');
+
+let started_at = (type(req.started_at) == 'int' && req.started_at > 0) ? req.started_at : now_sec();
+write_json_atomic(STATUS_PATH, {
+	job_id,
+	sig: req.sig ?? '',
+	state: 'running',
+	phase: 'scanning',
+	started_at
+});
+
+let rpcd_path = getenv('ABFD_RPCD_MOD_PATH');
+if (type(rpcd_path) != 'string' || !length(rpcd_path) || !stat(rpcd_path))
+	rpcd_path = RPCD_MOD_PATH;
+
+try {
+	let factory = loadfile(rpcd_path);
+	if (type(factory) != 'function')
+		die('Unable to load ' + rpcd_path);
+	let mod = factory();
+	let svc = mod ? mod['luci.adblock_dashboard'] : null;
+	if (!svc || !svc.search_ram_log || type(svc.search_ram_log.call) != 'function')
+		die('search_ram_log method unavailable');
+
+	let res = svc.search_ram_log.call({ args: req.args });
+	if (current_job_matches(job_id)) {
+		write_json_atomic(RESULT_PATH, {
+			job_id,
+			sig: req.sig ?? '',
+			state: 'done',
+			meta: res?.meta ?? {},
+			rows: (type(res?.rows) == 'array') ? res.rows : []
+		});
+	}
+}
+catch (e) {
+	if (current_job_matches(job_id)) {
+		write_json_atomic(RESULT_PATH, {
+			job_id,
+			sig: req.sig ?? '',
+			state: 'error',
+			error: '' + e
+		});
+	}
+}
+
+cleanup_if_owner(job_id, my_pid);
