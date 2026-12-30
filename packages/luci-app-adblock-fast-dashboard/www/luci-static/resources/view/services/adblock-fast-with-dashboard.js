@@ -230,7 +230,6 @@ return view.extend({
 				}
 
 				const savedTab = readActiveTab();
-				const shouldPreload = !savedTab || savedTab === TAB_ID;
 
 				return Promise.resolve()
 					.then(() => L.require('adblock-dashboard.dashboard'))
@@ -245,24 +244,16 @@ return view.extend({
 								savedTab
 							};
 						}
-						if (!shouldPreload) {
-							return {
-								upstreamProto,
-								upstreamData,
-								dashAvailable: true,
-								dashMod,
-								dashInitial: null,
-								savedTab
-							};
-						}
-						return Promise.resolve(dashMod.fetchInitial()).then((dashInitial) => ({
+						// Fetch dashboard telemetry asynchronously after render() so slow/backfilling
+						// collector or rpcd calls never block the AdBlock Fast page from opening.
+						return {
 							upstreamProto,
 							upstreamData,
 							dashAvailable: true,
 							dashMod,
-							dashInitial,
+							dashInitial: null,
 							savedTab
-						}));
+						};
 					})
 					.catch((err) => {
 						if (typeof console !== 'undefined' && typeof console.error === 'function') {

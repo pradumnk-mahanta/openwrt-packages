@@ -1635,10 +1635,12 @@ function filter_rows(rows, args) {
 	return out;
 }
 
+const COLLECTOR_TIMEOUT_S = 2;
+
 function get_ubus() {
 	if (!ubus_conn) {
 		try {
-			ubus_conn = connect();
+			ubus_conn = connect(null, COLLECTOR_TIMEOUT_S);
 		}
 		catch (e) {
 			ubus_conn = null;
